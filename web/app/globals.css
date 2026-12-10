@@ -190,6 +190,7 @@ button:disabled {
 
 .trash-item {
   display: block;
+  cursor: default;
 }
 
 .trash-actions {
@@ -217,7 +218,10 @@ button:disabled {
   background: transparent;
   border-radius: 9px;
   padding: 9px 10px;
-  display: block;
+  /* 这里曾被写成 display:block，把删除按钮挤到了第二行；保持 flex 让按钮贴在标题行右侧。 */
+  display: flex;
+  align-items: center;
+  gap: 8px;
   margin-bottom: 2px;
 }
 

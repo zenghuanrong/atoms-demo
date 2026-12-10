@@ -1258,7 +1258,11 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
           <button
             className={`sidebar-tab ${trashOpen ? "active" : ""}`}
             type="button"
-            onClick={() => setTrashOpen(true)}
+            onClick={() => {
+              setTrashOpen(true);
+              // 切到回收站必须重新拉一次，否则只在恢复/彻底删除后才更新，进去永远显示为空。
+              refreshProjects(true).catch((reason: Error) => setError(reason.message));
+            }}
           >
             回收站 <span className="sidebar-tab-count">{trashProjects.length}</span>
           </button>
