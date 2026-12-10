@@ -143,6 +143,14 @@ func (s *Server) finalizeRun(runID string) {
 }
 
 // workerCtx 把任务从请求生命周期上摘下来：用户刷新或断网不该把生成掐死。
+// withStoreCtx 专门给收尾写库用：客户端一刷新 r.Context() 就取消了，
+// 用它写库才不会把 run 永久留在进行中（真实错误文案也会一起丢掉）。
+func (s *Server) withStoreCtx(r *http.Request, fn func(ctx context.Context)) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 8*time.Second)
+	defer cancel()
+	fn(ctx)
+}
+
 func workerCtx(r *http.Request, budget time.Duration) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(r.Context()), budget)
 }
@@ -373,21 +381,25 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request) {
 		if len(info.InterruptContexts) > 0 {
 			interruptID = info.InterruptContexts[0].ID
 		}
-		_ = s.Store.SetRunInterrupt(r.Context(), run.ID, interruptID)
-		_ = s.Store.SetRunStatus(r.Context(), run.ID, "awaiting_confirm", "")
-		latest, _ := s.Store.GetRun(r.Context(), run.ID)
 		var plan any
-		if latest != nil && latest.Plan != nil {
-			plan = latest.Plan
-		}
+		s.withStoreCtx(r, func(ctx context.Context) {
+			_ = s.Store.SetRunInterrupt(ctx, run.ID, interruptID)
+			_ = s.Store.SetRunStatus(ctx, run.ID, "awaiting_confirm", "")
+			// 方案也要从库里读回来：客户端断开时内存里的 plan 不可靠。
+			if latest, _ := s.Store.GetRun(ctx, run.ID); latest != nil && latest.Plan != nil {
+				plan = latest.Plan
+			}
+		})
 		stream.emit("awaiting_confirm", map[string]any{"runId": run.ID, "plan": plan})
 		stream.emit("done", map[string]any{"ok": true, "awaiting": true, "stage": "plan"})
 		return
 	}
 	if err != nil {
-		_ = s.Store.AppendRunStep(r.Context(), run.ID, "error", err.Error(), 0, 0)
-		_ = s.Store.SetRunStatus(r.Context(), run.ID, "error", err.Error())
-		_, _ = s.Store.AppendMessage(r.Context(), p.ID, "assistant", "error", map[string]any{"message": err.Error()})
+		s.withStoreCtx(r, func(ctx context.Context) {
+			_ = s.Store.AppendRunStep(ctx, run.ID, "error", err.Error(), 0, 0)
+			_ = s.Store.SetRunStatus(ctx, run.ID, "error", err.Error())
+			_, _ = s.Store.AppendMessage(ctx, p.ID, "assistant", "error", map[string]any{"message": err.Error()})
+		})
 		stream.emit("error", map[string]any{"message": err.Error()})
 		stream.emit("done", map[string]any{"ok": false})
 		return
@@ -478,21 +490,28 @@ func (s *Server) revise(w http.ResponseWriter, r *http.Request) {
 	_ = s.Store.AppendRunStep(r.Context(), run.ID, "apply", "已识别修改意图："+in.Label, 0, 0)
 	_, _ = s.Store.AppendMessage(r.Context(), p.ID, "user", "text", map[string]any{"text": req})
 
-	err = s.PatchGraph.Invoke(r.Context(), run.ID, stream.emit, req)
+	// 补丁链路要和生成一样扛住客户端断开：刷新页面不该把正在跑的修改杀掉。
+	worker, cancel := workerCtx(r, 20*time.Minute)
+	defer cancel()
+	err = s.PatchGraph.Invoke(worker, run.ID, stream.emit, req)
 	if info, interrupted := compose.ExtractInterruptInfo(err); interrupted {
 		id := ""
 		if len(info.InterruptContexts) > 0 {
 			id = info.InterruptContexts[0].ID
 		}
-		_ = s.Store.SetRunStatus(r.Context(), run.ID, "awaiting_apply", "")
-		emitRunDiff(r.Context(), s.Store, run.ID, id, stream.emit)
+		s.withStoreCtx(r, func(ctx context.Context) {
+			_ = s.Store.SetRunStatus(ctx, run.ID, "awaiting_apply", "")
+			emitRunDiff(ctx, s.Store, run.ID, id, stream.emit)
+		})
 		stream.emit("done", map[string]any{"ok": true, "awaiting": true, "stage": "diff"})
 		return
 	}
 	if err != nil {
-		_ = s.Store.AppendRunStep(r.Context(), run.ID, "error", err.Error(), 0, 0)
-		_ = s.Store.SetRunStatus(r.Context(), run.ID, "error", err.Error())
-		_, _ = s.Store.AppendMessage(r.Context(), p.ID, "assistant", "error", map[string]any{"message": err.Error()})
+		s.withStoreCtx(r, func(ctx context.Context) {
+			_ = s.Store.AppendRunStep(ctx, run.ID, "error", err.Error(), 0, 0)
+			_ = s.Store.SetRunStatus(ctx, run.ID, "error", err.Error())
+			_, _ = s.Store.AppendMessage(ctx, p.ID, "assistant", "error", map[string]any{"message": err.Error()})
+		})
 		stream.emit("error", map[string]any{"message": err.Error()})
 		stream.emit("done", map[string]any{"ok": false})
 		return
@@ -711,15 +730,19 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 			if len(info.InterruptContexts) > 0 {
 				id = info.InterruptContexts[0].ID
 			}
-			_ = s.Store.SetRunInterrupt(r.Context(), run.ID, id)
-			_ = s.Store.SetRunStatus(r.Context(), run.ID, "awaiting_confirm", "")
+			s.withStoreCtx(r, func(ctx context.Context) {
+				_ = s.Store.SetRunInterrupt(ctx, run.ID, id)
+				_ = s.Store.SetRunStatus(ctx, run.ID, "awaiting_confirm", "")
+			})
 			stream.emit("awaiting_confirm", map[string]any{"runId": run.ID, "plan": run.Plan})
 			stream.emit("done", map[string]any{"ok": true, "awaiting": true, "stage": "plan"})
 			return
 		}
-		_ = s.Store.AppendRunStep(r.Context(), run.ID, "error", err.Error(), 0, 0)
-		_ = s.Store.SetRunStatus(r.Context(), run.ID, "error", err.Error())
-		_, _ = s.Store.AppendMessage(r.Context(), p.ID, "assistant", "error", map[string]any{"message": err.Error()})
+		s.withStoreCtx(r, func(ctx context.Context) {
+			_ = s.Store.AppendRunStep(ctx, run.ID, "error", err.Error(), 0, 0)
+			_ = s.Store.SetRunStatus(ctx, run.ID, "error", err.Error())
+			_, _ = s.Store.AppendMessage(ctx, p.ID, "assistant", "error", map[string]any{"message": err.Error()})
+		})
 		stream.emit("error", map[string]any{"message": err.Error()})
 		stream.emit("done", map[string]any{"ok": false})
 		return
@@ -748,21 +771,27 @@ func (s *Server) resumePatch(w http.ResponseWriter, r *http.Request, p *model.Pr
 	defer close(stopHeartbeat)
 	go stream.heartbeat(stopHeartbeat)
 
-	err := s.PatchGraph.Resume(r.Context(), run.ID, stream.emit, run.Requirement)
+	worker, cancel := workerCtx(r, 20*time.Minute)
+	defer cancel()
+	err := s.PatchGraph.Resume(worker, run.ID, stream.emit, run.Requirement)
 	if err != nil {
 		if info, interrupted := compose.ExtractInterruptInfo(err); interrupted {
 			id := ""
 			if len(info.InterruptContexts) > 0 {
 				id = info.InterruptContexts[0].ID
 			}
-			_ = s.Store.SetRunStatus(r.Context(), run.ID, "awaiting_apply", "")
-			emitRunDiff(r.Context(), s.Store, run.ID, id, stream.emit)
+			s.withStoreCtx(r, func(ctx context.Context) {
+				_ = s.Store.SetRunStatus(ctx, run.ID, "awaiting_apply", "")
+				emitRunDiff(ctx, s.Store, run.ID, id, stream.emit)
+			})
 			stream.emit("done", map[string]any{"ok": true, "awaiting": true, "stage": "diff"})
 			return
 		}
-		_ = s.Store.AppendRunStep(r.Context(), run.ID, "error", err.Error(), 0, 0)
-		_ = s.Store.SetRunStatus(r.Context(), run.ID, "error", err.Error())
-		_, _ = s.Store.AppendMessage(r.Context(), p.ID, "assistant", "error", map[string]any{"message": err.Error()})
+		s.withStoreCtx(r, func(ctx context.Context) {
+			_ = s.Store.AppendRunStep(ctx, run.ID, "error", err.Error(), 0, 0)
+			_ = s.Store.SetRunStatus(ctx, run.ID, "error", err.Error())
+			_, _ = s.Store.AppendMessage(ctx, p.ID, "assistant", "error", map[string]any{"message": err.Error()})
+		})
 		stream.emit("error", map[string]any{"message": err.Error()})
 		stream.emit("done", map[string]any{"ok": false})
 		return

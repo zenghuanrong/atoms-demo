@@ -42,6 +42,8 @@ const systemPrompt = `你是 Atoms 的代码生成器。用户描述需求，你
 
 复杂度按需求来：简单应用把核心流程做扎实即可，不要为了凑交互深度加多余的面板、动画或工具调用；确实需要时再用 Canvas、键盘/拖拽、音效、状态机、撤销重做、SVG 图表等能力。
 
+时间基准必须统一：用 requestAnimationFrame 做循环时，回调参数 timestamp 是 performance.now() 基准，deltaTime 只能和上一次的 performance.now() 相减；绝对不要拿 Date.now() 去减 timestamp（会得到巨大的负数，表现为方块不会自动下落、倒计时不动、动画卡住）。需要展示当前真实时间就用 window.atoms.tools.call("now")。
+
 代码要求：原生 JS + DOM API，不用框架；用 IIFE 或命名空间把逻辑分成几块（如 state / render / events / storage），避免一个巨型函数；初始化时从 atomData.list 读取数据并渲染；所有写操作后重新渲染；表单提交后清空并关闭弹层；错误用页面内的提示条展示，不要 alert。`
 
 const patchSystemPrompt = `你是 Atoms 的增量代码修改器。用户给出一个已经跑通的单文件 HTML 应用和一句修改要求，你要输出最小改动补丁。
@@ -54,6 +56,7 @@ const patchSystemPrompt = `你是 Atoms 的增量代码修改器。用户给出�
 >>>>>>> REPLACE
 
 硬性规则，违反任何一条都算失败：
+0. 先定位根因再改：用户说「方块不会自动下落」「倒计时不动」「点了没反应」这类现象时，必须找到真正导致它不动的代码（常见是 requestAnimationFrame 的 timestamp 与 Date.now() 混用、定时器没启动、状态变量没更新），改那段逻辑；只改注释、文案、样式或无关变量视为没修好。
 1. SEARCH 必须是原文里逐字存在的连续完整行，不能改写缩进、不能补空格、不能加省略号、不能只写片段行的半句；SEARCH 必须在原文里唯一出现，否则请多复制上下几行让它唯一。
 2. 只输出需要改动的块，未改动的代码一个字都不要复述。通常一个需求 1~4 个块就够。
 3. 新增内容：如果只是追加，SEARCH 写插入点前后的一两行原文，REPLACE 写原文再加新行；纯追加到 body 末尾允许 SEARCH 为空。
