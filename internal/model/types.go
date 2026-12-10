@@ -78,6 +78,8 @@ type Step struct {
 	At    string `json:"at"`
 	// Chars 可选：该步骤时刻已产出字符数，0/省略表示暂无。
 	Chars int `json:"chars,omitempty"`
+	// Lines 可选：该步骤时刻已完成的代码行数（按 '\n' 计数），0/省略表示暂无。
+	Lines int `json:"lines,omitempty"`
 }
 
 type Run struct {

@@ -363,7 +363,7 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.finalizeRun(run.ID)
 	_ = s.Store.SetRunIntent(r.Context(), run.ID, in, in.Skill)
-	_ = s.Store.AppendRunStep(r.Context(), run.ID, "plan", "已识别意图："+in.Label, 0)
+	_ = s.Store.AppendRunStep(r.Context(), run.ID, "plan", "已识别意图："+in.Label, 0, 0)
 	_, _ = s.Store.AppendMessage(r.Context(), p.ID, "user", "text", map[string]any{"text": req})
 	emitter := stream.emit
 
@@ -387,7 +387,7 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		_ = s.Store.AppendRunStep(r.Context(), run.ID, "error", err.Error(), 0)
+		_ = s.Store.AppendRunStep(r.Context(), run.ID, "error", err.Error(), 0, 0)
 		_ = s.Store.SetRunStatus(r.Context(), run.ID, "error", err.Error())
 		_, _ = s.Store.AppendMessage(r.Context(), p.ID, "assistant", "error", map[string]any{"message": err.Error()})
 		stream.emit("error", map[string]any{"message": err.Error()})
@@ -473,7 +473,7 @@ func (s *Server) revise(w http.ResponseWriter, r *http.Request) {
 	defer s.finalizeRun(run.ID)
 	_ = s.Store.SetRunPlan(r.Context(), run.ID, plan, "patching")
 	_ = s.Store.SetRunIntent(r.Context(), run.ID, in, in.Skill)
-	_ = s.Store.AppendRunStep(r.Context(), run.ID, "apply", "已识别修改意图："+in.Label, 0)
+	_ = s.Store.AppendRunStep(r.Context(), run.ID, "apply", "已识别修改意图："+in.Label, 0, 0)
 	_, _ = s.Store.AppendMessage(r.Context(), p.ID, "user", "text", map[string]any{"text": req})
 
 	err = s.PatchGraph.Invoke(r.Context(), run.ID, stream.emit, req)
@@ -488,7 +488,7 @@ func (s *Server) revise(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		_ = s.Store.AppendRunStep(r.Context(), run.ID, "error", err.Error(), 0)
+		_ = s.Store.AppendRunStep(r.Context(), run.ID, "error", err.Error(), 0, 0)
 		_ = s.Store.SetRunStatus(r.Context(), run.ID, "error", err.Error())
 		_, _ = s.Store.AppendMessage(r.Context(), p.ID, "assistant", "error", map[string]any{"message": err.Error()})
 		stream.emit("error", map[string]any{"message": err.Error()})
@@ -693,7 +693,7 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 			stream.emit("done", map[string]any{"ok": true, "awaiting": true, "stage": "plan"})
 			return
 		}
-		_ = s.Store.AppendRunStep(r.Context(), run.ID, "error", err.Error(), 0)
+		_ = s.Store.AppendRunStep(r.Context(), run.ID, "error", err.Error(), 0, 0)
 		_ = s.Store.SetRunStatus(r.Context(), run.ID, "error", err.Error())
 		_, _ = s.Store.AppendMessage(r.Context(), p.ID, "assistant", "error", map[string]any{"message": err.Error()})
 		stream.emit("error", map[string]any{"message": err.Error()})
@@ -735,7 +735,7 @@ func (s *Server) resumePatch(w http.ResponseWriter, r *http.Request, p *model.Pr
 			stream.emit("done", map[string]any{"ok": true, "awaiting": true, "stage": "diff"})
 			return
 		}
-		_ = s.Store.AppendRunStep(r.Context(), run.ID, "error", err.Error(), 0)
+		_ = s.Store.AppendRunStep(r.Context(), run.ID, "error", err.Error(), 0, 0)
 		_ = s.Store.SetRunStatus(r.Context(), run.ID, "error", err.Error())
 		_, _ = s.Store.AppendMessage(r.Context(), p.ID, "assistant", "error", map[string]any{"message": err.Error()})
 		stream.emit("error", map[string]any{"message": err.Error()})

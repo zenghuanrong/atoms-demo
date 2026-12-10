@@ -498,21 +498,22 @@ func (s *Store) CountActiveRuns(ctx context.Context, projectID string) (int, err
 }
 
 // AppendRunStep 向 runs.steps 追加一条进度记录（jsonb 数组拼接，绝不覆盖旧步骤）。
-// stage 用稳定英文枚举，label 是中文展示文案；at 取服务端 UTC RFC3339；chars 为可选产出字符数。
-func (s *Store) AppendRunStep(ctx context.Context, runID, stage, label string, chars int) error {
+// stage 用稳定英文枚举，label 是中文展示文案；at 取服务端 UTC RFC3339；chars/lines 为可选进度。
+func (s *Store) AppendRunStep(ctx context.Context, runID, stage, label string, chars, lines int) error {
 	step, _ := json.Marshal(model.Step{
 		Stage: stage,
 		Label: label,
 		At:    time.Now().UTC().Format(time.RFC3339),
 		Chars: chars,
+		Lines: lines,
 	})
 	_, err := s.pool.Exec(ctx, `UPDATE runs SET steps = steps || $2::jsonb, updated_at=now() WHERE id=$1`, runID, string(step))
 	return err
 }
 
-// UpsertRunStep 同 stage 的最后一步原地更新（label/chars/at），没有则追加；
+// UpsertRunStep 同 stage 的最后一步原地更新（label/chars/lines/at），没有则追加；
 // 用于高频进度（如流式写作），避免步骤流被刷爆。
-func (s *Store) UpsertRunStep(ctx context.Context, runID, stage, label string, chars int) error {
+func (s *Store) UpsertRunStep(ctx context.Context, runID, stage, label string, chars, lines int) error {
 	var stepsRaw []byte
 	err := s.pool.QueryRow(ctx, `SELECT coalesce(steps,'[]'::jsonb) FROM runs WHERE id=$1`, runID).Scan(&stepsRaw)
 	if err != nil {
@@ -520,7 +521,7 @@ func (s *Store) UpsertRunStep(ctx context.Context, runID, stage, label string, c
 	}
 	var steps []model.Step
 	_ = json.Unmarshal(stepsRaw, &steps)
-	step := model.Step{Stage: stage, Label: label, At: time.Now().UTC().Format(time.RFC3339), Chars: chars}
+	step := model.Step{Stage: stage, Label: label, At: time.Now().UTC().Format(time.RFC3339), Chars: chars, Lines: lines}
 	if n := len(steps); n > 0 && steps[n-1].Stage == stage {
 		steps[n-1] = step
 	} else {
@@ -544,7 +545,7 @@ func (s *Store) MarkRunError(ctx context.Context, runID, message string) error {
 	if err != nil {
 		return err
 	}
-	return s.AppendRunStep(ctx, runID, "error", message, 0)
+	return s.AppendRunStep(ctx, runID, "error", message, 0, 0)
 }
 
 // MarkActiveRunsError 批量把进行中的 run 标成 error（启动自愈：重启必然中断这批任务）。

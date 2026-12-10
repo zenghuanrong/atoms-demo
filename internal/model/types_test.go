@@ -28,6 +28,31 @@ func TestStepJSONOmitsZeroChars(t *testing.T) {
 	}
 }
 
+func TestStepLinesRoundTrip(t *testing.T) {
+	b, err := json.Marshal(Step{Stage: "writing", Label: "写代码", At: "2026-12-10T07:12:01Z", Chars: 0, Lines: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "lines") {
+		t.Fatalf("lines 为 0 时必须省略，got %s", string(b))
+	}
+
+	b, err = json.Marshal(Step{Stage: "writing", Label: "写代码", At: "2026-12-10T07:12:01Z", Chars: 5200, Lines: 132})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m["lines"].(float64) != 132 {
+		t.Fatalf("lines 应保留 132，got %v", m["lines"])
+	}
+	if m["chars"].(float64) != 5200 {
+		t.Fatalf("chars 应保留 5200，got %v", m["chars"])
+	}
+}
+
 func TestRunStepsDefaultArray(t *testing.T) {
 	r := Run{Steps: nil}
 	b, err := json.Marshal(r)
