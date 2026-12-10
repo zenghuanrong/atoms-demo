@@ -320,13 +320,76 @@ func (c *Client) callArk(ctx context.Context, requirement string, plan model.Pla
 		"model":       c.Model,
 		"temperature": 0.2,
 		"max_tokens":  24000,
-		"stream":      false,
+		"stream":      true,
 		"messages": []map[string]string{
 			{"role": "system", "content": systemPrompt},
 			{"role": "user", "content": user},
 		},
 	}
-	return c.callChat(ctx, body)
+	// 流式：24000 token 的产物要跑好几分钟，非流式会整段卡在等响应头直到超时。
+	return c.streamChat(ctx, body)
+}
+
+// streamChat 走 OpenAI 兼容的 SSE 流，边收边拼正文。
+// 只取 delta.content，忽略 reasoning_content；[DONE] 或流结束即收工。
+func (c *Client) streamChat(ctx context.Context, body map[string]any) (string, error) {
+	raw, _ := json.Marshal(body)
+	url := strings.TrimRight(c.BaseURL, "/") + "/chat/completions"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	req.Header.Set("Accept", "text/event-stream")
+	// 不设 Client.Timeout，交给 ctx（worker 预算）控制整体时长。
+	client := &http.Client{}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("模型接口请求失败：%w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		text, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return "", fmt.Errorf("模型接口返回 %d：%s", resp.StatusCode, strings.TrimSpace(string(text)))
+	}
+	var b strings.Builder
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if payload == "" {
+			continue
+		}
+		if payload == "[DONE]" {
+			break
+		}
+		var chunk struct {
+			Choices []struct {
+				Delta struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+			continue
+		}
+		for _, ch := range chunk.Choices {
+			b.WriteString(ch.Delta.Content)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return "", fmt.Errorf("读取模型流失败：%w", err)
+	}
+	out := b.String()
+	if strings.TrimSpace(out) == "" {
+		return "", fmt.Errorf("模型返回为空")
+	}
+	return out, nil
 }
 
 func (c *Client) callChat(ctx context.Context, body map[string]any) (string, error) {

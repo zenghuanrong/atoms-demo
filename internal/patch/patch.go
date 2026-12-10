@@ -39,7 +39,8 @@ func Parse(raw string) ([]Block, error) {
 		return nil
 	}
 
-	for _, line := range strings.Split(text, "\n") {		trimmed := strings.TrimSpace(line)
+	for _, line := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(line)
 		lower := strings.ToLower(trimmed)
 		switch {
 		case strings.HasPrefix(lower, searchMark):

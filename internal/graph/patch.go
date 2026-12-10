@@ -196,8 +196,8 @@ func (s *PatchService) applyNode(ctx context.Context, candidate string) (*model.
 		"html":        candidate,
 		"previewHtml": shim.Preview(candidate, run.ProjectID),
 		"meta": map[string]any{
-			"chars":    len(candidate),
-			"mode":     strategy,
+			"chars": len(candidate),
+			"mode":  strategy,
 			"model": s.LLM.ModelName(),
 		},
 	})
