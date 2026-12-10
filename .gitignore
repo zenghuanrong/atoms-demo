@@ -6,6 +6,11 @@ web/.next
 .thevibehosting*
 *.key
 *.pem
+*_key
+*_key.pub
+*_key.pem
+atoms-server
+atoms-server-*
 *.bak-*
 .db.env
 .vibe-create.json
