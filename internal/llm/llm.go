@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"atoms-full/internal/model"
@@ -35,18 +36,11 @@ const systemPrompt = `你是 Atoms 的代码生成器。用户描述需求，你
    工具调用必须用 try/catch 包住，失败时降级到本地实现，保证页面还能用。
 4. 每个按钮都必须有真实的事件处理；DOM id 唯一；不写 TODO、不写占位文案、不写"功能开发中"。
 5. 生成的应用必须中文界面，适配手机宽度，具备空态、必填校验、删除确认。
-6. 体积控制在 120KB 以内；最多 4 个主视图（例如列表 + 详情 + 统计 + 设置），也可以单页多面板。不要为了压体积砍掉功能，宁可把重复代码抽成函数。
+6. 产物硬上限 60KB；视图按需求给，不要堆多余面板。重复代码抽成函数，不要为了压体积砍掉核心功能。
 
 设计要求：现代扁平风格，浅色背景，主色不超过两种，圆角 10px 左右，间距统一；不要使用 emoji 当图标；不要写营销文案，直接给能用的工具。
 
-复杂度要求：允许做真正有交互深度的应用，不要只做增删改查表单。在单文件 + 零外链的前提下，以下能力都可以用，鼓励按需求选用：
-- Canvas 2D 渲染 + requestAnimationFrame 动画循环（游戏、博弈模拟、图表、粒子/物理沙盘、像素画板）
-- 键盘事件（keydown/keyup，含方向键与 WASD）、Pointer/Touch 拖拽（pointerdown/move/up）、缩放与吸附
-- WebAudio 生成音效或节拍（AudioContext 合成，不加载音频文件）
-- 明确的状态机：菜单 / 进行中 / 暂停 / 结算，或 编辑 / 预览 / 导出
-- 算法逻辑：寻路、碰撞检测、排序与筛选、分页、撤销重做（undo/redo 栈）、本地缓存草稿
-- 复杂表单：多步向导、动态增删行、字段联动与校验、批量操作、键盘快捷键
-- 基于数据的可视化：内联 SVG 折线/柱状/环形图、热力格子、进度条组，全部自己算自己画
+复杂度按需求来：简单应用把核心流程做扎实即可，不要为了凑交互深度加多余的面板、动画或工具调用；确实需要时再用 Canvas、键盘/拖拽、音效、状态机、撤销重做、SVG 图表等能力。
 
 代码要求：原生 JS + DOM API，不用框架；用 IIFE 或命名空间把逻辑分成几块（如 state / render / events / storage），避免一个巨型函数；初始化时从 atomData.list 读取数据并渲染；所有写操作后重新渲染；表单提交后清空并关闭弹层；错误用页面内的提示条展示，不要 alert。`
 
@@ -146,7 +140,36 @@ func (c *Client) Patch(ctx context.Context, requirement string, plan model.Plan,
 	return content, model.Meta{Chars: len(content), MS: time.Since(started).Milliseconds(), Model: c.ModelName()}, nil
 }
 
-func (c *Client) Generate(ctx context.Context, requirement string, plan model.Plan, previousHTML string) (string, model.Meta, error) {
+// sizeTier 按需求复杂度分档：目标体积区间与实现建议。
+type sizeTier struct {
+	Key    string
+	Target string
+	Advice string
+}
+
+func sizeTierFor(plan model.Plan) sizeTier {
+	switch plan.Skill {
+	case "game", "simulator":
+		return sizeTier{"complex", "30–35KB", "复杂应用：可保留多面板、Canvas/音效/状态机等能力，但代码保持紧凑；超长产物允许走续写补齐收尾。"}
+	case "dashboard", "editor":
+		return sizeTier{"medium", "20–35KB", "中等应用：多视图或编辑器/看板足够，不要为凑体积加多余图表与面板。"}
+	case "ledger", "todo", "expense", "inventory", "notes", "clock", "calc":
+		return sizeTier{"simple", "8–15KB", "简单应用：不要堆功能，先把核心做对。数据类列表 + 新增/编辑 + 详情足够；交互类只保留核心流程，不加多余动画与工具调用。"}
+	}
+	if plan.Kind == "interactive" {
+		return sizeTier{"medium", "20–35KB", "中等应用：多视图或编辑器/看板足够，不要为凑体积加多余图表与面板。"}
+	}
+	return sizeTier{"simple", "8–15KB", "简单应用：不要堆功能，先把核心做对。数据类列表 + 新增/编辑 + 详情足够；交互类只保留核心流程，不加多余动画与工具调用。"}
+}
+
+// sizeGuidance 输出本次复杂度档位的体积目标与实现建议，拼进用户消息。
+func sizeGuidance(plan model.Plan) string {
+	t := sizeTierFor(plan)
+	return "本次复杂度档位：" + t.Key + "（目标体积 " + t.Target + "）。" + t.Advice
+}
+
+// Generate 调模型生成应用。onProgress 可选：流式写作中按节流回调已收字符数，传 nil 表示不需要进度。
+func (c *Client) Generate(ctx context.Context, requirement string, plan model.Plan, previousHTML string, onProgress func(int)) (string, model.Meta, error) {
 	started := time.Now()
 	if c.GatewayURL != "" {
 		html, chars, err := c.callGateway(ctx, requirement, plan, previousHTML)
@@ -158,7 +181,7 @@ func (c *Client) Generate(ctx context.Context, requirement string, plan model.Pl
 	if c.BaseURL == "" || c.APIKey == "" || c.Model == "" {
 		return "", model.Meta{}, fmt.Errorf("缺少模型配置：MODEL_BASE_URL / MODEL_API_KEY / MODEL_NAME，或配置 MODEL_GATEWAY_URL")
 	}
-	content, err := c.callArk(ctx, requirement, plan, previousHTML)
+	content, err := c.callArk(ctx, requirement, plan, previousHTML, onProgress)
 	if err != nil {
 		return "", model.Meta{}, err
 	}
@@ -197,9 +220,9 @@ func (c *Client) callGateway(ctx context.Context, requirement string, plan model
 		"可用工具：now({timezone?})、calc({expression})、uuid()、rand_int({min,max})、text_stats({text})。now 返回的 human 字段是可直接显示的中文时间字符串，不要再套 new Date()。"
 	reqText := requirement
 	if previousHTML != "" {
-		reqText = "修改要求：" + requirement + "\n\n已确认方案：\n" + planText(plan) + toolHint
+		reqText = "修改要求：" + requirement + "\n\n已确认方案：\n" + planText(plan) + "\n" + sizeGuidance(plan) + toolHint
 	} else {
-		reqText = "需求：" + requirement + "\n\n已确认方案：\n" + planText(plan) + "\n请严格按方案生成。" + toolHint
+		reqText = "需求：" + requirement + "\n\n已确认方案：\n" + planText(plan) + "\n" + sizeGuidance(plan) + "\n请严格按方案生成。" + toolHint
 	}
 	body := map[string]any{
 		"requirement": reqText,
@@ -321,10 +344,10 @@ func parseGatewaySSE(body io.Reader) (string, int, error) {
 	return artifact.HTML, artifact.Meta.Chars, nil
 }
 
-func (c *Client) callArk(ctx context.Context, requirement string, plan model.Plan, previousHTML string) (string, error) {
-	user := "需求：" + requirement + "\n\n已确认方案：\n" + planText(plan) + "\n请直接生成应用。"
+func (c *Client) callArk(ctx context.Context, requirement string, plan model.Plan, previousHTML string, onProgress func(int)) (string, error) {
+	user := "需求：" + requirement + "\n\n已确认方案：\n" + planText(plan) + "\n" + sizeGuidance(plan) + "\n请直接生成应用。"
 	if previousHTML != "" {
-		user = "这是上一版应用的完整 HTML：\n\n" + previousHTML + "\n\n修改要求：" + requirement + "\n\n已确认方案：\n" + planText(plan) + "\n请输出修改后的完整 HTML，未要求改动的部分保持原样。"
+		user = "这是上一版应用的完整 HTML：\n\n" + previousHTML + "\n\n修改要求：" + requirement + "\n\n已确认方案：\n" + planText(plan) + "\n" + sizeGuidance(plan) + "\n请输出修改后的完整 HTML，未要求改动的部分保持原样。"
 	}
 	body := map[string]any{
 		"model":       c.Model,
@@ -337,7 +360,7 @@ func (c *Client) callArk(ctx context.Context, requirement string, plan model.Pla
 		},
 	}
 	// 流式：24000 token 的产物要跑好几分钟，非流式会整段卡在等响应头直到超时。
-	return c.streamChat(ctx, body)
+	return c.streamChat(ctx, body, onProgress)
 }
 
 // Continue 只让模型产出「剩余的那一段」：产物被 max_tokens 截断时，
@@ -362,16 +385,43 @@ func (c *Client) Continue(ctx context.Context, plan model.Plan, tail, problems s
 			{"role": "user", "content": user},
 		},
 	}
-	out, err := c.streamChat(ctx, body)
+	out, err := c.streamChat(ctx, body, nil)
 	if err != nil {
 		return "", model.Meta{}, err
 	}
 	return out, model.Meta{Chars: len(out), MS: time.Since(started).Milliseconds(), Model: c.ModelName()}, nil
 }
 
+var (
+	errStreamFirstByte = errors.New("模型首包超时")
+	errStreamIdle      = errors.New("模型流空闲超时")
+)
+
+const (
+	// streamFirstByteTimeout 请求发出后等待第一个 SSE 数据行的上限。
+	streamFirstByteTimeout = 90 * time.Second
+	// streamIdleTimeout 流中途相邻两个数据行之间的最大间隔。
+	streamIdleTimeout = 60 * time.Second
+)
+
 // streamChat 走 OpenAI 兼容的 SSE 流，边收边拼正文。
 // 只取 delta.content，忽略 reasoning_content；[DONE] 或流结束即收工。
-func (c *Client) streamChat(ctx context.Context, body map[string]any) (string, error) {
+// 阶段超时：首字节 90 秒、读流空闲 60 秒；这两类超时自动重试一次（新建连接、同一 body），
+// 其余错误（HTTP 状态、空返回）不重试。父 ctx 取消立即返回。
+func (c *Client) streamChat(ctx context.Context, body map[string]any, onProgress func(int)) (string, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		out, err := c.streamChatOnce(ctx, body, onProgress)
+		if err == nil {
+			return out, nil
+		}
+		if !errors.Is(err, errStreamFirstByte) && !errors.Is(err, errStreamIdle) {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("模型响应超时，已重试一次仍无响应，请稍后重试")
+}
+
+func (c *Client) streamChatOnce(ctx context.Context, body map[string]any, onProgress func(int)) (string, error) {
 	raw, _ := json.Marshal(body)
 	url := strings.TrimRight(c.BaseURL, "/") + "/chat/completions"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
@@ -381,7 +431,7 @@ func (c *Client) streamChat(ctx context.Context, body map[string]any) (string, e
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.APIKey)
 	req.Header.Set("Accept", "text/event-stream")
-	// 不设 Client.Timeout，交给 ctx（worker 预算）控制整体时长。
+	// 不设 Client.Timeout，整体时长交给 ctx（worker 预算）；分段超时由下面的计时器判定。
 	client := &http.Client{}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -392,43 +442,102 @@ func (c *Client) streamChat(ctx context.Context, body map[string]any) (string, e
 		text, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return "", fmt.Errorf("模型接口返回 %d：%s", resp.StatusCode, strings.TrimSpace(string(text)))
 	}
+
+	lines := make(chan string)
+	readDone := make(chan error, 1)
+	go func() {
+		scanner := bufio.NewScanner(resp.Body)
+		scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
+		for scanner.Scan() {
+			select {
+			case <-ctx.Done():
+				readDone <- ctx.Err()
+				return
+			case lines <- scanner.Text():
+			}
+		}
+		readDone <- scanner.Err()
+	}()
+
 	var b strings.Builder
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "data:") {
-			continue
+	var chars int32
+	// 进度回调：每 2 秒最多推一次已收字符数；结束时补一次终值。
+	if onProgress != nil {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					onProgress(int(atomic.LoadInt32(&chars)))
+				}
+			}
+		}()
+		defer func() { onProgress(int(atomic.LoadInt32(&chars))) }()
+	}
+	firstByte := time.NewTimer(streamFirstByteTimeout)
+	defer firstByte.Stop()
+	var idle *time.Timer
+	defer func() {
+		if idle != nil {
+			idle.Stop()
 		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" {
-			continue
+	}()
+	receivedFirst := false
+
+	for {
+		var idleCh <-chan time.Time
+		if idle != nil {
+			idleCh = idle.C
 		}
-		if payload == "[DONE]" {
-			break
-		}
-		var chunk struct {
-			Choices []struct {
-				Delta struct {
-					Content string `json:"content"`
-				} `json:"delta"`
-			} `json:"choices"`
-		}
-		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
-			continue
-		}
-		for _, ch := range chunk.Choices {
-			b.WriteString(ch.Delta.Content)
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-firstByte.C:
+			return "", errStreamFirstByte
+		case <-idleCh:
+			return "", errStreamIdle
+		case err := <-readDone:
+			return b.String(), err
+		case line, ok := <-lines:
+			if !ok {
+				select {
+				case err := <-readDone:
+					return b.String(), err
+				default:
+					return b.String(), nil
+				}
+			}
+			if strings.HasPrefix(line, "data:") {
+				payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+				if payload != "" && payload != "[DONE]" {
+					var chunk struct {
+						Choices []struct {
+							Delta struct {
+								Content string `json:"content"`
+							} `json:"delta"`
+						} `json:"choices"`
+					}
+					if err := json.Unmarshal([]byte(payload), &chunk); err == nil {
+						for _, ch := range chunk.Choices {
+							b.WriteString(ch.Delta.Content)
+							atomic.AddInt32(&chars, int32(len(ch.Delta.Content)))
+						}
+					}
+				}
+			}
+			// 每收到一行就重置空闲计时器；首行到达后才启用空闲判定。
+			if !receivedFirst {
+				receivedFirst = true
+				firstByte.Stop()
+				idle = time.NewTimer(streamIdleTimeout)
+			} else {
+				idle.Reset(streamIdleTimeout)
+			}
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return "", fmt.Errorf("读取模型流失败：%w", err)
-	}
-	out := b.String()
-	if strings.TrimSpace(out) == "" {
-		return "", fmt.Errorf("模型返回为空")
-	}
-	return out, nil
 }
 
 func (c *Client) callChat(ctx context.Context, body map[string]any) (string, error) {

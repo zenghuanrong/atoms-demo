@@ -22,6 +22,11 @@ func BuildWithSkill(requirement string) model.Plan {
 	}
 	plan.Skill = pack.ID
 	plan.SkillHints = pack.Hints
+	// 命中技能包且有要点时，把要点作为方案附加建议的初始值填进 extra；
+	// 没命中或没有 hints 就留空，不编造。用户确认方案时可以在确认卡里修改这段文字。
+	if hints := strings.TrimSpace(pack.Hints); hints != "" {
+		plan.Extra = "建议：" + hints
+	}
 	if pack.Kind != "" {
 		plan.Kind = pack.Kind
 	}

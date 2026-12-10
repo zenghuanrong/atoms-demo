@@ -1,0 +1,42 @@
+package model
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func TestStepJSONOmitsZeroChars(t *testing.T) {
+	b, err := json.Marshal(Step{Stage: "plan", Label: "拆解需求", At: "2026-12-10T07:12:01Z", Chars: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "chars") {
+		t.Fatalf("chars 为 0 时必须省略，got %s", string(b))
+	}
+
+	b, err = json.Marshal(Step{Stage: "review", Label: "保存版本", At: "2026-12-10T07:13:00Z", Chars: 1234})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m["chars"].(float64) != 1234 {
+		t.Fatalf("chars 应保留 1234，got %v", m["chars"])
+	}
+}
+
+func TestRunStepsDefaultArray(t *testing.T) {
+	r := Run{Steps: nil}
+	b, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Steps 为 nil 时序列化为 null 也可接受；这里只校验结构不报错。
+	var out Run
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -68,6 +68,7 @@ func (s *Server) Routes() http.Handler {
 		r.Get("/projects", s.listProjects)
 		r.Post("/projects", s.createProject)
 		r.Get("/projects/{id}", s.getProject)
+		r.Delete("/projects/{id}", s.deleteProject)
 		r.Get("/skills", s.listSkills)
 		r.Get("/tools", s.listTools)
 		r.Post("/intent", s.intentPreview)
@@ -77,7 +78,9 @@ func (s *Server) Routes() http.Handler {
 		r.Post("/projects/{id}/discard", s.discard)
 		r.Get("/projects/{id}/pending", s.pending)
 		r.Post("/projects/{id}/resume", s.resume)
-		r.Post("/projects/{id}/restore", s.restore)
+		r.Post("/projects/{id}/restore", s.restoreProject)
+		r.Post("/projects/{id}/versions/restore", s.restoreVersion)
+		r.Post("/projects/{id}/purge", s.purgeProject)
 		r.Post("/projects/{id}/publish", s.publish)
 		r.Post("/projects/{id}/records", s.projectRecords)
 		r.Post("/projects/{id}/tools", s.projectTool)
@@ -127,6 +130,18 @@ func (s *Server) end(projectID string) {
 	<-s.sem
 }
 
+// finalizeRun 终态兜底：请求 / 协程异常退出时，若 run 仍在进行中，标成 error 并附可重试提示。
+// 写库用独立短超时 ctx，避免客户端断开后父 ctx 已取消、写不进去。
+func (s *Server) finalizeRun(runID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	active, err := s.Store.IsRunActive(ctx, runID)
+	if err != nil || !active {
+		return
+	}
+	_ = s.Store.MarkRunError(ctx, runID, "生成中断：任务异常退出。点重试即可")
+}
+
 // workerCtx 把任务从请求生命周期上摘下来：用户刷新或断网不该把生成掐死。
 func workerCtx(r *http.Request, budget time.Duration) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(r.Context()), budget)
@@ -165,7 +180,13 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "缺少匿名会话")
 		return
 	}
-	projects, err := s.Store.ListProjects(r.Context(), sid)
+	var projects []model.Project
+	var err error
+	if r.URL.Query().Get("trash") == "1" {
+		projects, err = s.Store.ListTrashProjects(r.Context(), sid)
+	} else {
+		projects, err = s.Store.ListProjects(r.Context(), sid)
+	}
 	if err != nil {
 		fail(w, 500, err.Error())
 		return
@@ -340,7 +361,9 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err.Error())
 		return
 	}
+	defer s.finalizeRun(run.ID)
 	_ = s.Store.SetRunIntent(r.Context(), run.ID, in, in.Skill)
+	_ = s.Store.AppendRunStep(r.Context(), run.ID, "plan", "已识别意图："+in.Label, 0)
 	_, _ = s.Store.AppendMessage(r.Context(), p.ID, "user", "text", map[string]any{"text": req})
 	emitter := stream.emit
 
@@ -364,6 +387,7 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		_ = s.Store.AppendRunStep(r.Context(), run.ID, "error", err.Error(), 0)
 		_ = s.Store.SetRunStatus(r.Context(), run.ID, "error", err.Error())
 		_, _ = s.Store.AppendMessage(r.Context(), p.ID, "assistant", "error", map[string]any{"message": err.Error()})
 		stream.emit("error", map[string]any{"message": err.Error()})
@@ -446,8 +470,10 @@ func (s *Server) revise(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err.Error())
 		return
 	}
+	defer s.finalizeRun(run.ID)
 	_ = s.Store.SetRunPlan(r.Context(), run.ID, plan, "patching")
 	_ = s.Store.SetRunIntent(r.Context(), run.ID, in, in.Skill)
+	_ = s.Store.AppendRunStep(r.Context(), run.ID, "apply", "已识别修改意图："+in.Label, 0)
 	_, _ = s.Store.AppendMessage(r.Context(), p.ID, "user", "text", map[string]any{"text": req})
 
 	err = s.PatchGraph.Invoke(r.Context(), run.ID, stream.emit, req)
@@ -462,6 +488,7 @@ func (s *Server) revise(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		_ = s.Store.AppendRunStep(r.Context(), run.ID, "error", err.Error(), 0)
 		_ = s.Store.SetRunStatus(r.Context(), run.ID, "error", err.Error())
 		_, _ = s.Store.AppendMessage(r.Context(), p.ID, "assistant", "error", map[string]any{"message": err.Error()})
 		stream.emit("error", map[string]any{"message": err.Error()})
@@ -509,6 +536,15 @@ func (s *Server) pending(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// 卡在进行中超过 15 分钟的 run 就地兜底成 error，避免前端无限等待；
+	// 标记后同一次响应就会带出 error 字段。写库用独立短超时 ctx。
+	if latest, _ := s.Store.LatestRun(r.Context(), p.ID); latest != nil {
+		if active, _ := s.Store.IsRunActive(r.Context(), latest.ID); active && time.Since(latest.UpdatedAt) > 15*time.Minute {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = s.Store.MarkRunError(bgCtx, latest.ID, "生成中断：上游模型长时间没有返回内容。点重试即可")
+			cancel()
+		}
+	}
 	run, err := s.Store.LatestPendingRun(r.Context(), p.ID)
 	if err != nil {
 		fail(w, 500, err.Error())
@@ -526,6 +562,9 @@ func (s *Server) pending(w http.ResponseWriter, r *http.Request) {
 		"note":     "",
 		"plan":     run.Plan,
 		"hunks":    []any{},
+		"intent":   run.Intent,
+		"steps":    run.Steps,
+		"error":    run.Error,
 	}
 	if run.Status == "awaiting_apply" {
 		html, strategy, note, diffRaw, gerr := s.Store.GetRunCandidate(r.Context(), run.ID)
@@ -608,6 +647,7 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "该修改已放弃")
 		return
 	}
+	defer s.finalizeRun(run.ID)
 	if run.Mode == "patch" {
 		s.resumePatch(w, r, p, run)
 		return
@@ -653,6 +693,7 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 			stream.emit("done", map[string]any{"ok": true, "awaiting": true, "stage": "plan"})
 			return
 		}
+		_ = s.Store.AppendRunStep(r.Context(), run.ID, "error", err.Error(), 0)
 		_ = s.Store.SetRunStatus(r.Context(), run.ID, "error", err.Error())
 		_, _ = s.Store.AppendMessage(r.Context(), p.ID, "assistant", "error", map[string]any{"message": err.Error()})
 		stream.emit("error", map[string]any{"message": err.Error()})
@@ -673,6 +714,7 @@ func (s *Server) resumePatch(w http.ResponseWriter, r *http.Request, p *model.Pr
 		return
 	}
 	defer s.end(p.ID)
+	defer s.finalizeRun(run.ID)
 
 	_ = s.Store.SetRunStatus(r.Context(), run.ID, "applying", "")
 	sseHeaders(w)
@@ -693,6 +735,7 @@ func (s *Server) resumePatch(w http.ResponseWriter, r *http.Request, p *model.Pr
 			stream.emit("done", map[string]any{"ok": true, "awaiting": true, "stage": "diff"})
 			return
 		}
+		_ = s.Store.AppendRunStep(r.Context(), run.ID, "error", err.Error(), 0)
 		_ = s.Store.SetRunStatus(r.Context(), run.ID, "error", err.Error())
 		_, _ = s.Store.AppendMessage(r.Context(), p.ID, "assistant", "error", map[string]any{"message": err.Error()})
 		stream.emit("error", map[string]any{"message": err.Error()})
@@ -702,7 +745,8 @@ func (s *Server) resumePatch(w http.ResponseWriter, r *http.Request, p *model.Pr
 	stream.emit("done", map[string]any{"ok": true})
 }
 
-func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
+// restoreVersion 从历史版本恢复出一个新版本（旧版本恢复能力，路由迁到 /versions/restore）。
+func (s *Server) restoreVersion(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.requireProject(w, r)
 	if !ok {
 		return
@@ -717,6 +761,74 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "version": v})
+}
+
+// deleteProject 软删项目：正在生成时拒绝（409），成功返回 {"ok":true}。
+func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireProject(w, r)
+	if !ok {
+		return
+	}
+	n, err := s.Store.CountActiveRuns(r.Context(), p.ID)
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	if n > 0 {
+		fail(w, 409, "项目正在生成中，等任务结束后再删除")
+		return
+	}
+	if err := s.Store.SoftDeleteProject(r.Context(), p.ID); err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// restoreProject 从回收站恢复项目：清空 deleted_at。
+func (s *Server) restoreProject(w http.ResponseWriter, r *http.Request) {
+	sid := session(r)
+	if sid == "" {
+		fail(w, 401, "缺少匿名会话")
+		return
+	}
+	p, err := s.Store.GetProjectForSession(r.Context(), chi.URLParam(r, "id"), sid)
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	if p == nil {
+		fail(w, 404, "项目不存在或无权访问")
+		return
+	}
+	if err := s.Store.RestoreProject(r.Context(), p.ID); err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// purgeProject 物理删除项目及其全部子数据（回收站里的项目可彻底清除）。
+func (s *Server) purgeProject(w http.ResponseWriter, r *http.Request) {
+	sid := session(r)
+	if sid == "" {
+		fail(w, 401, "缺少匿名会话")
+		return
+	}
+	p, err := s.Store.GetProjectForSession(r.Context(), chi.URLParam(r, "id"), sid)
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	if p == nil {
+		fail(w, 404, "项目不存在或无权访问")
+		return
+	}
+	if err := s.Store.PurgeProject(r.Context(), p.ID); err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 func (s *Server) publish(w http.ResponseWriter, r *http.Request) {
