@@ -357,6 +357,24 @@ function DiffCard({
   );
 }
 
+const TrashIcon = () => (
+  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13M10 11v6M14 11v6" />
+  </svg>
+);
+
+const RestoreIcon = () => (
+  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M4 9a8 8 0 1 1-1 5" /><path d="M4 4v5h5" />
+  </svg>
+);
+
+const PurgeIcon = () => (
+  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12" /><path d="M10 11l4 4M14 11l-4 4" />
+  </svg>
+);
+
 export default function AtomsPage() {  const [projects, setProjects] = useState<Project[]>([]);
   const [workspace, setWorkspace] = useState<Workspace | null>(null);
   const [activeProjectId, setActiveProjectId] = useState("");
@@ -1280,11 +1298,25 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
                     </span>
                   </div>
                   <div className="trash-actions">
-                    <button className="mini-btn" type="button" onClick={() => restoreProject(project)}>
-                      恢复
+                    <button
+                      className="icon-btn"
+                      type="button"
+                      title="恢复"
+                      aria-label="恢复"
+                      onClick={() => restoreProject(project)}
+                    >
+                      <RestoreIcon />
+                      <span className="icon-tip">恢复</span>
                     </button>
-                    <button className="mini-btn danger" type="button" onClick={() => purgeProject(project)}>
-                      彻底删除
+                    <button
+                      className="icon-btn danger"
+                      type="button"
+                      title="彻底删除"
+                      aria-label="彻底删除"
+                      onClick={() => purgeProject(project)}
+                    >
+                      <PurgeIcon />
+                      <span className="icon-tip">彻底删除</span>
                     </button>
                   </div>
                 </div>
@@ -1323,15 +1355,17 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
                   </div>
                 </div>
                 <button
-                  className="mini-btn trash-btn"
+                  className="icon-btn trash-btn"
                   type="button"
+                  title="删除"
                   aria-label="删除对话"
                   onClick={(event) => {
                     event.stopPropagation();
                     deleteProject(project);
                   }}
                 >
-                  删除
+                  <TrashIcon />
+                  <span className="icon-tip">删除</span>
                 </button>
               </div>
             ))

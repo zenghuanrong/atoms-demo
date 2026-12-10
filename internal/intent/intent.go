@@ -58,7 +58,12 @@ var askWords = []string{"怎么用", "是什么", "为什么", "能不能", "可
 // 只在 hasVersion=true 时启用，避免把新项目里的闲聊/评价误判成修改。
 //
 // evalRE 匹配对现有结果的不满评价：不够 + 形容词，以及常见贬义评价词。
-var evalRE = regexp.MustCompile(`不够[一-龥]{1,2}|不好[看用意]?|太丑|好丑|难看|好难看|太乱|太单调|太简陋|太复杂|太简单|不满意|不美观|不太行|不好看`)
+var evalRE = regexp.MustCompile(`不够[一-龥]{1,2}|不好[看用意]?|太丑|好丑|难看|好难看|太乱|太单调|太简陋|太复杂|太简单|不满意|不美观|不太行|不好看|没法玩|没法用|没法点|玩不了|用不了|不能用|点不动|打不开|加载不出|白屏|黑屏|没反应|卡住|卡死|闪退|报错`)
+
+// regenWords 是"整体重做"的要求：语义上等于把这一版推翻重来，
+// 之前完全没覆盖，导致「没法玩，重新生成」这种最直白的指令被判成 clarify。
+var regenWords = []string{"重新生成", "重新做", "重新来", "重新写", "重做", "重来", "重写", "重生成",
+	"再生成", "再做一遍", "再来一遍", "再试一次", "换个版本", "换一版", "换一个版本"}
 
 // expectMarkers 表达"希望/想要/可以/会出现…"等期望口吻；effectMarkers 说明句子在描述应用上的具体效果。
 // 两类同时命中才判为修改方向，避免"可以吗"这类客套/问句误判。
@@ -105,6 +110,28 @@ func Classify(text string, hasVersion bool) Result {
 	// modifyVerbs 里的「支持」提前吃掉；剥完若仍有明确动作词（如「能不能加一个筛选」
 	// 剥掉「能不能」后还剩「加」），仍按动作句处理。
 	stripped := stripAskWords(lower)
+
+	// 2.0) 明确要求整体重做：有版本就是改这一版，没版本就按原样新建一次。
+	if containsAny(lower, regenWords) {
+		if hasVersion {
+			res.Kind = KindModify
+			res.Action = ActionRevise
+			res.Label = "重新生成"
+			res.Reason = "命中重新生成/重做要求"
+			res.Confidence = 0.85
+			if pack := skillpack.Match(raw); pack != nil {
+				res.Skill, res.SkillName = pack.ID, pack.Name
+			}
+			return res
+		}
+		res.Kind = KindNewApp
+		res.Action = ActionGenerate
+		res.Label = "新建应用"
+		res.Reason = "没有版本时按重新生成处理"
+		res.Confidence = 0.8
+		return res
+	}
+
 	if hasVersion && containsAny(stripped, modifyVerbs) && !containsAny(lower, buildVerbs) {
 		res.Kind = KindModify
 		res.Action = ActionRevise

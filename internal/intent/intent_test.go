@@ -117,3 +117,30 @@ func TestNoVersionPrefersBuild(t *testing.T) {
 		t.Fatalf("没识别到新建/修改时必须给引导语")
 	}
 }
+
+func TestRegenerateAndBrokenFeedback(t *testing.T) {
+	cases := []struct {
+		text       string
+		hasVersion bool
+		wantKind   string
+		wantAction string
+	}{
+		{"没法玩，重新生成", true, KindModify, ActionRevise},
+		{"重新生成", true, KindModify, ActionRevise},
+		{"重做一遍", true, KindModify, ActionRevise},
+		{"没法玩", true, KindModify, ActionRevise},
+		{"玩不了", true, KindModify, ActionRevise},
+		{"打不开了", true, KindModify, ActionRevise},
+		{"白屏了", true, KindModify, ActionRevise},
+		{"重新生成", false, KindNewApp, ActionGenerate},
+		// 无版本时不能把抱怨当成修改
+		{"没法玩", false, KindClarify, ActionClarify},
+	}
+	for _, c := range cases {
+		got := Classify(c.text, c.hasVersion)
+		if got.Kind != c.wantKind || got.Action != c.wantAction {
+			t.Fatalf("%q(hasVersion=%v): got %s/%s, want %s/%s (%s)",
+				c.text, c.hasVersion, got.Kind, got.Action, c.wantKind, c.wantAction, got.Reason)
+		}
+	}
+}
