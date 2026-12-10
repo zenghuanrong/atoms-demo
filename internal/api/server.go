@@ -40,6 +40,8 @@ type Server struct {
 }
 
 var (
+	// 并发名额满时请求先排队，最多等这么久；超时才回"并发满"。
+	queueWait      = 4 * time.Minute
 	errProjectBusy = errors.New("这个项目已经有任务在跑了，等它结束再发，或者刷新页面看进度")
 	errServerBusy  = errors.New("服务器当前并发生成已满，稍等一下再试")
 )
@@ -92,7 +94,7 @@ func (s *Server) Routes() http.Handler {
 
 // begin 取两层锁：全局并发信号量 + 单项目互斥。
 // 不同项目可以并行，同一项目仍然串行，避免版本互相覆盖。
-func (s *Server) begin(projectID string) error {
+func (s *Server) begin(ctx context.Context, projectID string) error {
 	// 先判项目重复，再抢全局名额：同项目重复点击应该得到"项目忙"，
 	// 而不是含糊的"服务器并发满"。
 	s.mu.Lock()
@@ -102,15 +104,20 @@ func (s *Server) begin(projectID string) error {
 	}
 	s.projects[projectID] = true
 	s.mu.Unlock()
+	// 名额满时排队等，而不是立刻把用户打回去：多人同时用的时候第三个请求
+	// 值得等一会儿，直接报错等于功能不可用。最多等 queueWait。
+	timer := time.NewTimer(queueWait)
+	defer timer.Stop()
 	select {
 	case s.sem <- struct{}{}:
 		return nil
-	default:
-		s.mu.Lock()
-		delete(s.projects, projectID)
-		s.mu.Unlock()
-		return errServerBusy
+	case <-timer.C:
+	case <-ctx.Done():
 	}
+	s.mu.Lock()
+	delete(s.projects, projectID)
+	s.mu.Unlock()
+	return errServerBusy
 }
 
 func (s *Server) end(projectID string) {
@@ -321,7 +328,7 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := s.begin(p.ID); err != nil {
+	if err := s.begin(r.Context(), p.ID); err != nil {
 		stream.emit("error", map[string]any{"message": err.Error()})
 		stream.emit("done", map[string]any{"ok": false})
 		return
@@ -422,7 +429,7 @@ func (s *Server) revise(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := s.begin(p.ID); err != nil {
+	if err := s.begin(r.Context(), p.ID); err != nil {
 		stream.emit("error", map[string]any{"message": err.Error()})
 		stream.emit("done", map[string]any{"ok": false})
 		return
@@ -605,7 +612,7 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 		s.resumePatch(w, r, p, run)
 		return
 	}
-	if err := s.begin(p.ID); err != nil {
+	if err := s.begin(r.Context(), p.ID); err != nil {
 		fail(w, 429, err.Error())
 		return
 	}
@@ -661,7 +668,7 @@ func (s *Server) resumePatch(w http.ResponseWriter, r *http.Request, p *model.Pr
 		fail(w, 409, "该修改不在待确认状态")
 		return
 	}
-	if err := s.begin(p.ID); err != nil {
+	if err := s.begin(r.Context(), p.ID); err != nil {
 		fail(w, 429, err.Error())
 		return
 	}
