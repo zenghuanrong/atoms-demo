@@ -1,0 +1,249 @@
+package graph
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/cloudwego/eino/compose"
+
+	"atoms-full/internal/htmlex"
+	"atoms-full/internal/llm"
+	"atoms-full/internal/model"
+	"atoms-full/internal/planner"
+	"atoms-full/internal/shim"
+	"atoms-full/internal/store"
+	"atoms-full/internal/validate"
+)
+
+type ctxKey string
+
+const (
+	runIDKey ctxKey = "atoms.runID"
+	emitKey  ctxKey = "atoms.emit"
+)
+
+type EmitFunc func(event string, payload any)
+
+func WithRun(ctx context.Context, runID string, emit EmitFunc) context.Context {
+	ctx = context.WithValue(ctx, runIDKey, runID)
+	return context.WithValue(ctx, emitKey, emit)
+}
+
+func runID(ctx context.Context) string {
+	v, _ := ctx.Value(runIDKey).(string)
+	return v
+}
+
+func emit(ctx context.Context, event string, payload any) {
+	if fn, ok := ctx.Value(emitKey).(EmitFunc); ok && fn != nil {
+		fn(event, payload)
+	}
+}
+
+type Service struct {
+	Store *store.Store
+	LLM   *llm.Client
+	run   compose.Runnable[string, *model.Result]
+}
+
+func New(ctx context.Context, st *store.Store, client *llm.Client) (*Service, error) {
+	s := &Service{Store: st, LLM: client}
+	g := compose.NewGraph[string, *model.Result]()
+
+	if err := g.AddLambdaNode("plan", compose.InvokableLambda(s.planNode)); err != nil {
+		return nil, err
+	}
+	if err := g.AddLambdaNode("generate", compose.InvokableLambda(s.generateNode)); err != nil {
+		return nil, err
+	}
+	if err := g.AddLambdaNode("validate", compose.InvokableLambda(s.validateNode)); err != nil {
+		return nil, err
+	}
+	if err := g.AddEdge(compose.START, "plan"); err != nil {
+		return nil, err
+	}
+	if err := g.AddEdge("plan", "generate"); err != nil {
+		return nil, err
+	}
+	if err := g.AddEdge("generate", "validate"); err != nil {
+		return nil, err
+	}
+	if err := g.AddEdge("validate", compose.END); err != nil {
+		return nil, err
+	}
+	r, err := g.Compile(ctx,
+		compose.WithCheckPointStore(st),
+		compose.WithInterruptBeforeNodes([]string{"generate"}),
+		compose.WithGraphName("atoms_generate"),
+	)
+	if err != nil {
+		return nil, err
+	}
+	s.run = r
+	return s, nil
+}
+
+func (s *Service) planNode(ctx context.Context, requirement string) (*model.Plan, error) {
+	rid := runID(ctx)
+	run, err := s.Store.GetRun(ctx, rid)
+	if err != nil {
+		return nil, err
+	}
+	if run == nil {
+		return nil, fmt.Errorf("run not found")
+	}
+	emit(ctx, "step", map[string]any{"stage": "plan", "label": "正在拆解需求，生成方案"})
+	plan := planner.BuildWithSkill(requirement)
+	if prev := s.currentPlan(ctx, run.ProjectID); prev != nil {
+		plan = *prev
+		plan.Summary = requirement
+		if len([]rune(plan.Summary)) > 80 {
+			plan.Summary = string([]rune(plan.Summary)[:80]) + "…"
+		}
+	}
+	if err := s.Store.SetRunPlan(ctx, rid, plan, "planning"); err != nil {
+		return nil, err
+	}
+	_ = s.Store.UpdateProjectTitle(ctx, run.ProjectID, plan.Title)
+	_, _ = s.Store.AppendMessage(ctx, run.ProjectID, "assistant", "plan", plan)
+	emit(ctx, "plan", map[string]any{"runId": rid, "plan": plan})
+	return &plan, nil
+}
+
+func (s *Service) generateNode(ctx context.Context, plan *model.Plan) (*model.Draft, error) {
+	rid := runID(ctx)
+	run, err := s.Store.GetRun(ctx, rid)
+	if err != nil {
+		return nil, err
+	}
+	if run == nil {
+		return nil, fmt.Errorf("run not found")
+	}
+	if run.Plan != nil {
+		plan = run.Plan
+	}
+	if plan == nil {
+		return nil, fmt.Errorf("缺少已确认方案")
+	}
+
+	previousHTML := ""
+	if project, err := s.Store.GetProjectByID(ctx, run.ProjectID); err == nil && project != nil && project.CurrentVersionID != "" {
+		if version, err := s.Store.GetVersion(ctx, run.ProjectID, project.CurrentVersionID); err == nil && version != nil {
+			previousHTML = version.HTML
+		}
+	}
+	emit(ctx, "step", map[string]any{"stage": "generate", "label": "正在写代码"})
+	raw, meta, err := s.LLM.Generate(ctx, run.Requirement, *plan, previousHTML)
+	if err != nil {
+		return nil, err
+	}
+	html, note, err := htmlex.Extract(raw)
+	if err != nil {
+		return nil, err
+	}
+	html = htmlex.StripGatewayShim(html)
+	if note != "" {
+		meta.Note = note
+	}
+	draft := &model.Draft{Plan: *plan, HTML: html, Raw: raw, Meta: meta}
+	check := validate.Validate(html, *plan)
+
+	for attempts := 1; attempts <= 2 && !check.OK; attempts++ {
+		emit(ctx, "step", map[string]any{
+			"stage": "repair",
+			"label": fmt.Sprintf("校验未通过，正在修复（第 %d 轮）", attempts),
+		})
+		fixReq := "修复以下校验问题，保持其余功能不变：\n- " + strings.Join(check.Errors, "\n- ")
+		raw, meta, err = s.LLM.Generate(ctx, fixReq, *plan, html)
+		if err != nil {
+			return nil, err
+		}
+		next, _, err := htmlex.Extract(raw)
+		if err != nil {
+			continue
+		}
+		html = htmlex.StripGatewayShim(next)
+		draft.HTML = html
+		draft.Raw = raw
+		draft.Meta = meta
+		draft.Attempts = attempts
+		check = validate.Validate(html, *plan)
+	}
+	if !check.OK {
+		return nil, fmt.Errorf("生成物未通过校验：%s", strings.Join(check.Errors, "；"))
+	}
+	draft.Meta.Chars = len(html)
+	return draft, nil
+}
+
+func (s *Service) validateNode(ctx context.Context, draft *model.Draft) (*model.Result, error) {
+	rid := runID(ctx)
+	run, err := s.Store.GetRun(ctx, rid)
+	if err != nil {
+		return nil, err
+	}
+	if run == nil {
+		return nil, fmt.Errorf("run not found")
+	}
+	check := validate.Validate(draft.HTML, draft.Plan)
+	if !check.OK {
+		return nil, fmt.Errorf("最终校验未通过：%s", strings.Join(check.Errors, "；"))
+	}
+	emit(ctx, "step", map[string]any{"stage": "persist", "label": "正在保存版本"})
+	version, err := s.Store.CreateVersion(ctx, run.ProjectID, draft.Plan, draft.HTML, "生成 v", s.LLM.ModelName())
+	if err != nil {
+		return nil, err
+	}
+	_ = s.Store.SetRunStatus(ctx, rid, "done", "")
+	_ = s.Store.Delete(ctx, rid)
+	_, _ = s.Store.AppendMessage(ctx, run.ProjectID, "assistant", "artifact", map[string]any{
+		"versionId": version.ID,
+		"seq":       version.Seq,
+		"chars":     version.Chars,
+	})
+	result := &model.Result{VersionID: version.ID, HTML: draft.HTML, Meta: draft.Meta}
+	emit(ctx, "artifact", map[string]any{
+		"runId":       rid,
+		"versionId":   version.ID,
+		"seq":         version.Seq,
+		"html":        draft.HTML,
+		"previewHtml": shim.Preview(draft.HTML, run.ProjectID),
+		"meta": map[string]any{
+			"chars":    draft.Meta.Chars,
+			"ms":       draft.Meta.MS,
+			"model":    draft.Meta.Model,
+			"note":     draft.Meta.Note,
+			"attempts": draft.Attempts,
+		},
+	})
+	return result, nil
+}
+
+func (s *Service) currentPlan(ctx context.Context, projectID string) *model.Plan {
+	project, err := s.Store.GetProjectByID(ctx, projectID)
+	if err != nil || project == nil || project.CurrentVersionID == "" {
+		return nil
+	}
+	version, err := s.Store.GetVersion(ctx, projectID, project.CurrentVersionID)
+	if err != nil || version == nil {
+		return nil
+	}
+	plan := version.Plan
+	if title := strings.TrimSpace(project.Title); title != "" {
+		plan.Title = title
+	}
+	return &plan
+}
+
+func (s *Service) Invoke(ctx context.Context, runIDValue string, emitFn EmitFunc, requirement string) error {
+	ctx = WithRun(ctx, runIDValue, emitFn)
+	_, err := s.run.Invoke(ctx, requirement, compose.WithCheckPointID(runIDValue))
+	return err
+}
+
+func (s *Service) Resume(ctx context.Context, runIDValue string, emitFn EmitFunc, requirement string) error {
+	ctx = WithRun(ctx, runIDValue, emitFn)
+	_, err := s.run.Invoke(compose.Resume(ctx), requirement, compose.WithCheckPointID(runIDValue))
+	return err
+}

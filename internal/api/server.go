@@ -1,0 +1,845 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/cloudwego/eino/compose"
+	"github.com/go-chi/chi/v5"
+
+	"atoms-full/internal/graph"
+	"atoms-full/internal/intent"
+	"atoms-full/internal/llm"
+	"atoms-full/internal/model"
+	"atoms-full/internal/shim"
+	"atoms-full/internal/store"
+)
+
+type Server struct {
+	Store         *store.Store
+	Graph         *graph.Service
+	PatchGraph    *graph.PatchService
+	LLM           *llm.Client
+	WebRoot       string
+	PublicBaseURL string
+
+	mu   sync.Mutex
+	busy bool
+}
+
+func New(st *store.Store, g *graph.Service, pg *graph.PatchService, client *llm.Client, webRoot, publicBaseURL string) *Server {
+	return &Server{Store: st, Graph: g, PatchGraph: pg, LLM: client, WebRoot: webRoot, PublicBaseURL: strings.TrimRight(publicBaseURL, "/")}
+}
+
+func (s *Server) Routes() http.Handler {
+	r := chi.NewRouter()
+	r.Get("/health", s.health)
+	r.Route("/api", func(r chi.Router) {
+		r.Get("/projects", s.listProjects)
+		r.Post("/projects", s.createProject)
+		r.Get("/projects/{id}", s.getProject)
+		r.Get("/skills", s.listSkills)
+		r.Get("/tools", s.listTools)
+		r.Post("/intent", s.intentPreview)
+		r.Post("/tools/run", s.publicTool)
+		r.Post("/projects/{id}/generate", s.generate)
+		r.Post("/projects/{id}/revise", s.revise)
+		r.Post("/projects/{id}/discard", s.discard)
+		r.Get("/projects/{id}/pending", s.pending)
+		r.Post("/projects/{id}/resume", s.resume)
+		r.Post("/projects/{id}/restore", s.restore)
+		r.Post("/projects/{id}/publish", s.publish)
+		r.Post("/projects/{id}/records", s.projectRecords)
+		r.Post("/projects/{id}/tools", s.projectTool)
+		r.Post("/apps/{slug}/records", s.appRecords)
+		r.Post("/apps/{slug}/tools", s.appTool)
+	})
+	r.Get("/p/{slug}", s.published)
+	r.Get("/", s.static)
+	r.Get("/_next/*", s.static)
+	r.Get("/favicon.ico", s.static)
+	r.NotFound(s.static)
+	return r
+}
+
+func (s *Server) begin() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.busy {
+		return false
+	}
+	s.busy = true
+	return true
+}
+
+func (s *Server) end() {
+	s.mu.Lock()
+	s.busy = false
+	s.mu.Unlock()
+}
+
+// workerCtx 把任务从请求生命周期上摘下来：用户刷新或断网不该把生成掐死。
+func workerCtx(r *http.Request, budget time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(r.Context()), budget)
+}
+
+func session(r *http.Request) string {
+	v := r.Header.Get("X-Atoms-Session")
+	if v == "" {
+		v = r.URL.Query().Get("session")
+	}
+	return strings.TrimSpace(v)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func fail(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]any{"ok": false, "error": message})
+}
+
+func decode(r *http.Request, v any) error {
+	defer r.Body.Close()
+	return json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(v)
+}
+
+func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]any{"ok": true, "service": "atoms-full"})
+}
+
+func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
+	sid := session(r)
+	if sid == "" {
+		fail(w, 400, "缺少匿名会话")
+		return
+	}
+	projects, err := s.Store.ListProjects(r.Context(), sid)
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "projects": projects})
+}
+
+func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		SessionID string `json:"sessionId"`
+		Title     string `json:"title"`
+	}
+	_ = decode(r, &body)
+	sid := body.SessionID
+	if sid == "" {
+		sid = session(r)
+	}
+	if sid == "" {
+		fail(w, 400, "缺少匿名会话")
+		return
+	}
+	p, err := s.Store.CreateProject(r.Context(), sid, body.Title)
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "project": p})
+}
+
+func (s *Server) requireProject(w http.ResponseWriter, r *http.Request) (*model.Project, bool) {
+	sid := session(r)
+	if sid == "" {
+		fail(w, 401, "缺少匿名会话")
+		return nil, false
+	}
+	p, err := s.Store.GetProject(r.Context(), chi.URLParam(r, "id"), sid)
+	if err != nil {
+		fail(w, 500, err.Error())
+		return nil, false
+	}
+	if p == nil {
+		fail(w, 404, "项目不存在或无权访问")
+		return nil, false
+	}
+	return p, true
+}
+
+func (s *Server) getProject(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireProject(w, r)
+	if !ok {
+		return
+	}
+	ws, err := s.Store.GetWorkspace(r.Context(), p.ID, session(r))
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "workspace": ws})
+}
+
+func writeSSE(w http.ResponseWriter, event string, payload any) {
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b)
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func sseHeaders(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+}
+
+type sseStream struct {
+	mu sync.Mutex
+	w  http.ResponseWriter
+}
+
+func newSSEStream(w http.ResponseWriter) *sseStream {
+	return &sseStream{w: w}
+}
+
+func (s *sseStream) emit(event string, payload any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	writeSSE(s.w, event, payload)
+}
+
+func (s *sseStream) ping() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, _ = fmt.Fprintf(s.w, ": ping\n\n")
+	if f, ok := s.w.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (s *sseStream) heartbeat(stop <-chan struct{}) {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			s.ping()
+		}
+	}
+}
+
+func (s *Server) generate(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireProject(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Requirement string `json:"requirement"`
+	}
+	if err := decode(r, &body); err != nil {
+		fail(w, 400, "请求体不是合法 JSON")
+		return
+	}
+	req := strings.TrimSpace(body.Requirement)
+	if req == "" {
+		fail(w, 400, "需求不能为空")
+		return
+	}
+	if len([]rune(req)) > 2000 {
+		fail(w, 400, "需求过长，控制在 2000 字以内")
+		return
+	}
+	// 意图闸门：没识别到新建/修改就返回引导，不建 run、不生成应用。
+	in := intent.Classify(req, p.CurrentVersionID != "")
+	if in.Kind == intent.KindModify && in.Skill == "" {
+		in = withProjectSkill(r, s, p.ID, in)
+	}
+	if in.Action == intent.ActionClarify {
+		clarifyIntent(w, r, s, p.ID, req, in)
+		return
+	}
+
+	sseHeaders(w)
+	stream := newSSEStream(w)
+	stopHeartbeat := make(chan struct{})
+	defer close(stopHeartbeat)
+	go stream.heartbeat(stopHeartbeat)
+	stream.emit("intent", in)
+
+	// 这句话其实是在调工具：直接执行并把结果当作回答，不生成应用，也不抢生成锁。
+	if in.Action == intent.ActionTool {
+		_, _ = s.Store.AppendMessage(r.Context(), p.ID, "user", "text", map[string]any{"text": req})
+		if s.runToolIntent(r, stream, p.ID, in) {
+			stream.emit("done", map[string]any{"ok": true, "intent": in.Kind})
+			return
+		}
+	}
+
+	if !s.begin() {
+		stream.emit("error", map[string]any{"message": "当前已有生成任务，请稍后再试"})
+		stream.emit("done", map[string]any{"ok": false})
+		return
+	}
+	defer s.end()
+
+	run, err := s.Store.CreateRun(r.Context(), p.ID, req)
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	_ = s.Store.SetRunIntent(r.Context(), run.ID, in, in.Skill)
+	_, _ = s.Store.AppendMessage(r.Context(), p.ID, "user", "text", map[string]any{"text": req})
+	emitter := stream.emit
+
+	worker, cancel := workerCtx(r, 6*time.Minute)
+	defer cancel()
+	err = s.Graph.Invoke(worker, run.ID, emitter, req)
+	if info, interrupted := compose.ExtractInterruptInfo(err); interrupted {
+		interruptID := ""
+		if len(info.InterruptContexts) > 0 {
+			interruptID = info.InterruptContexts[0].ID
+		}
+		_ = s.Store.SetRunInterrupt(r.Context(), run.ID, interruptID)
+		_ = s.Store.SetRunStatus(r.Context(), run.ID, "awaiting_confirm", "")
+		latest, _ := s.Store.GetRun(r.Context(), run.ID)
+		var plan any
+		if latest != nil && latest.Plan != nil {
+			plan = latest.Plan
+		}
+		stream.emit("awaiting_confirm", map[string]any{"runId": run.ID, "plan": plan})
+		stream.emit("done", map[string]any{"ok": true, "awaiting": true, "stage": "plan"})
+		return
+	}
+	if err != nil {
+		_ = s.Store.SetRunStatus(r.Context(), run.ID, "error", err.Error())
+		_, _ = s.Store.AppendMessage(r.Context(), p.ID, "assistant", "error", map[string]any{"message": err.Error()})
+		stream.emit("error", map[string]any{"message": err.Error()})
+		stream.emit("done", map[string]any{"ok": false})
+		return
+	}
+	stream.emit("done", map[string]any{"ok": true})
+}
+
+func (s *Server) revise(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireProject(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Requirement string `json:"requirement"`
+	}
+	if err := decode(r, &body); err != nil {
+		fail(w, 400, "请求体不是合法 JSON")
+		return
+	}
+	req := strings.TrimSpace(body.Requirement)
+	if req == "" {
+		fail(w, 400, "修改要求不能为空")
+		return
+	}
+	if len([]rune(req)) > 2000 {
+		fail(w, 400, "修改要求过长，控制在 2000 字以内")
+		return
+	}
+	if p.CurrentVersionID == "" {
+		fail(w, 409, "这个项目还没有版本，请先用生成接口创建第一版")
+		return
+	}
+	prev, err := s.Store.GetVersion(r.Context(), p.ID, p.CurrentVersionID)
+	if err != nil || prev == nil {
+		fail(w, 500, "读取上一版失败")
+		return
+	}
+	// 意图闸门：一句话既不是在改、也不是在建，就别把上一版改坏，先让用户说清楚。
+	in := intent.Classify(req, true)
+	if in.Skill == "" {
+		in = withProjectSkill(r, s, p.ID, in)
+	}
+	if in.Action == intent.ActionClarify {
+		clarifyIntent(w, r, s, p.ID, req, in)
+		return
+	}
+
+	sseHeaders(w)
+	stream := newSSEStream(w)
+	stopHeartbeat := make(chan struct{})
+	defer close(stopHeartbeat)
+	go stream.heartbeat(stopHeartbeat)
+	stream.emit("intent", in)
+
+	// 只问一句算数/时间时不改版本，也不占生成锁。
+	if in.Action == intent.ActionTool {
+		_, _ = s.Store.AppendMessage(r.Context(), p.ID, "user", "text", map[string]any{"text": req})
+		if s.runToolIntent(r, stream, p.ID, in) {
+			stream.emit("done", map[string]any{"ok": true, "intent": in.Kind})
+			return
+		}
+	}
+
+	if !s.begin() {
+		stream.emit("error", map[string]any{"message": "当前已有任务在跑，请稍后再试"})
+		stream.emit("done", map[string]any{"ok": false})
+		return
+	}
+	defer s.end()
+
+	plan := prev.Plan
+	plan.Summary = truncateRunes(req, 80)
+	if plan.Skill == "" {
+		plan.Skill = in.Skill
+	}
+	run, err := s.Store.CreateRunMode(r.Context(), p.ID, req, "patch")
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	_ = s.Store.SetRunPlan(r.Context(), run.ID, plan, "patching")
+	_ = s.Store.SetRunIntent(r.Context(), run.ID, in, in.Skill)
+	_, _ = s.Store.AppendMessage(r.Context(), p.ID, "user", "text", map[string]any{"text": req})
+
+	err = s.PatchGraph.Invoke(r.Context(), run.ID, stream.emit, req)
+	if info, interrupted := compose.ExtractInterruptInfo(err); interrupted {
+		id := ""
+		if len(info.InterruptContexts) > 0 {
+			id = info.InterruptContexts[0].ID
+		}
+		_ = s.Store.SetRunStatus(r.Context(), run.ID, "awaiting_apply", "")
+		emitRunDiff(r.Context(), s.Store, run.ID, id, stream.emit)
+		stream.emit("done", map[string]any{"ok": true, "awaiting": true, "stage": "diff"})
+		return
+	}
+	if err != nil {
+		_ = s.Store.SetRunStatus(r.Context(), run.ID, "error", err.Error())
+		_, _ = s.Store.AppendMessage(r.Context(), p.ID, "assistant", "error", map[string]any{"message": err.Error()})
+		stream.emit("error", map[string]any{"message": err.Error()})
+		stream.emit("done", map[string]any{"ok": false})
+		return
+	}
+	stream.emit("done", map[string]any{"ok": true})
+}
+
+func emitRunDiff(ctx context.Context, st *store.Store, runIDValue, interruptID string, emit func(string, any)) {
+	html, strategy, note, diffRaw, err := st.GetRunCandidate(ctx, runIDValue)
+	if err != nil {
+		emit("error", map[string]any{"message": "读取候选版本失败：" + err.Error()})
+		return
+	}
+	var hunks any = []any{}
+	if len(diffRaw) > 0 {
+		var parsed any
+		if err := json.Unmarshal(diffRaw, &parsed); err == nil && parsed != nil {
+			hunks = parsed
+		}
+	}
+	projectID := ""
+	if run, err := st.GetRun(ctx, runIDValue); err == nil && run != nil {
+		projectID = run.ProjectID
+	}
+	payload := map[string]any{
+		"runId":     runIDValue,
+		"mode":      strategy,
+		"note":      note,
+		"hunks":     hunks,
+		"chars":     len(html),
+		"interrupt": interruptID,
+	}
+	if html != "" && projectID != "" {
+		payload["previewHtml"] = shim.Preview(html, projectID)
+	}
+	emit("diff", payload)
+	emit("awaiting_apply", payload)
+}
+
+// pending 返回项目里还没确认的补丁或方案，供前端刷新后恢复。
+func (s *Server) pending(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireProject(w, r)
+	if !ok {
+		return
+	}
+	run, err := s.Store.LatestPendingRun(r.Context(), p.ID)
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	if run == nil {
+		writeJSON(w, 200, map[string]any{"ok": true, "run": nil})
+		return
+	}
+	payload := map[string]any{
+		"runId":    run.ID,
+		"status":   run.Status,
+		"mode":     run.Mode,
+		"strategy": "",
+		"note":     "",
+		"plan":     run.Plan,
+		"hunks":    []any{},
+	}
+	if run.Status == "awaiting_apply" {
+		html, strategy, note, diffRaw, gerr := s.Store.GetRunCandidate(r.Context(), run.ID)
+		if gerr != nil {
+			fail(w, 500, gerr.Error())
+			return
+		}
+		payload["strategy"] = strategy
+		payload["note"] = note
+		delete(payload, "mode")
+		payload["mode"] = strategy
+		if len(diffRaw) > 0 {
+			var hunks any
+			if err := json.Unmarshal(diffRaw, &hunks); err == nil && hunks != nil {
+				payload["hunks"] = hunks
+			}
+		}
+		if html != "" {
+			payload["previewHtml"] = shim.Preview(html, p.ID)
+		}
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "run": payload})
+}
+
+func (s *Server) discard(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireProject(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		RunID string `json:"runId"`
+	}
+	_ = decode(r, &body)
+	run, err := s.Store.GetRun(r.Context(), body.RunID)
+	if err != nil || run == nil || run.ProjectID != p.ID {
+		fail(w, 404, "任务不存在")
+		return
+	}
+	if run.Status == "done" {
+		fail(w, 409, "该任务已完成，无需放弃")
+		return
+	}
+	_ = s.Store.SetRunStatus(r.Context(), run.ID, "discarded", "")
+	_ = s.Store.Delete(r.Context(), run.ID)
+	_, _ = s.Store.AppendMessage(r.Context(), p.ID, "assistant", "text", map[string]any{"text": "已放弃这次修改，版本没有变化。"})
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func truncateRunes(s string, limit int) string {
+	runes := []rune(s)
+	if len(runes) <= limit {
+		return s
+	}
+	return string(runes[:limit]) + "…"
+}
+
+func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireProject(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		RunID string      `json:"runId"`
+		Plan  *model.Plan `json:"plan"`
+	}
+	if err := decode(r, &body); err != nil {
+		fail(w, 400, "请求体不是合法 JSON")
+		return
+	}
+	run, err := s.Store.GetRun(r.Context(), body.RunID)
+	if err != nil || run == nil || run.ProjectID != p.ID {
+		fail(w, 404, "生成任务不存在")
+		return
+	}
+	if run.Status == "done" {
+		fail(w, 409, "该任务已完成")
+		return
+	}
+	if run.Status == "discarded" {
+		fail(w, 409, "该修改已放弃")
+		return
+	}
+	if run.Mode == "patch" {
+		s.resumePatch(w, r, p, run)
+		return
+	}
+	if !s.begin() {
+		fail(w, 429, "当前已有生成任务，请稍后再试")
+		return
+	}
+	defer s.end()
+
+	plan := run.Plan
+	if body.Plan != nil {
+		plan = body.Plan
+		if plan.Title == "" {
+			plan.Title = "未命名应用"
+		}
+		_ = s.Store.SetRunPlan(r.Context(), run.ID, *plan, "generating")
+		_ = s.Store.UpdateProjectTitle(r.Context(), p.ID, plan.Title)
+	} else if plan != nil {
+		_ = s.Store.SetRunPlan(r.Context(), run.ID, *plan, "generating")
+	} else {
+		fail(w, 400, "缺少方案")
+		return
+	}
+	sseHeaders(w)
+	stream := newSSEStream(w)
+	stopHeartbeat := make(chan struct{})
+	defer close(stopHeartbeat)
+	go stream.heartbeat(stopHeartbeat)
+	emitter := stream.emit
+	worker, cancel := workerCtx(r, 6*time.Minute)
+	defer cancel()
+	err = s.Graph.Resume(worker, run.ID, emitter, run.Requirement)
+	if err != nil {
+		if info, interrupted := compose.ExtractInterruptInfo(err); interrupted {
+			id := ""
+			if len(info.InterruptContexts) > 0 {
+				id = info.InterruptContexts[0].ID
+			}
+			_ = s.Store.SetRunInterrupt(r.Context(), run.ID, id)
+			_ = s.Store.SetRunStatus(r.Context(), run.ID, "awaiting_confirm", "")
+			stream.emit("awaiting_confirm", map[string]any{"runId": run.ID, "plan": run.Plan})
+			stream.emit("done", map[string]any{"ok": true, "awaiting": true, "stage": "plan"})
+			return
+		}
+		_ = s.Store.SetRunStatus(r.Context(), run.ID, "error", err.Error())
+		_, _ = s.Store.AppendMessage(r.Context(), p.ID, "assistant", "error", map[string]any{"message": err.Error()})
+		stream.emit("error", map[string]any{"message": err.Error()})
+		stream.emit("done", map[string]any{"ok": false})
+		return
+	}
+	stream.emit("done", map[string]any{"ok": true})
+}
+
+// resumePatch 应用已确认的补丁：把候选版本落成一个新版本。
+func (s *Server) resumePatch(w http.ResponseWriter, r *http.Request, p *model.Project, run *model.Run) {
+	if run.Status != "awaiting_apply" && run.Status != "applying" {
+		fail(w, 409, "该修改不在待确认状态")
+		return
+	}
+	if !s.begin() {
+		fail(w, 429, "当前已有生成任务，请稍后再试")
+		return
+	}
+	defer s.end()
+
+	_ = s.Store.SetRunStatus(r.Context(), run.ID, "applying", "")
+	sseHeaders(w)
+	stream := newSSEStream(w)
+	stopHeartbeat := make(chan struct{})
+	defer close(stopHeartbeat)
+	go stream.heartbeat(stopHeartbeat)
+
+	err := s.PatchGraph.Resume(r.Context(), run.ID, stream.emit, run.Requirement)
+	if err != nil {
+		if info, interrupted := compose.ExtractInterruptInfo(err); interrupted {
+			id := ""
+			if len(info.InterruptContexts) > 0 {
+				id = info.InterruptContexts[0].ID
+			}
+			_ = s.Store.SetRunStatus(r.Context(), run.ID, "awaiting_apply", "")
+			emitRunDiff(r.Context(), s.Store, run.ID, id, stream.emit)
+			stream.emit("done", map[string]any{"ok": true, "awaiting": true, "stage": "diff"})
+			return
+		}
+		_ = s.Store.SetRunStatus(r.Context(), run.ID, "error", err.Error())
+		_, _ = s.Store.AppendMessage(r.Context(), p.ID, "assistant", "error", map[string]any{"message": err.Error()})
+		stream.emit("error", map[string]any{"message": err.Error()})
+		stream.emit("done", map[string]any{"ok": false})
+		return
+	}
+	stream.emit("done", map[string]any{"ok": true})
+}
+
+func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireProject(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		VersionID string `json:"versionId"`
+	}
+	_ = decode(r, &body)
+	v, err := s.Store.RestoreVersion(r.Context(), p.ID, body.VersionID)
+	if err != nil || v == nil {
+		fail(w, 404, "版本不存在")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "version": v})
+}
+
+func (s *Server) publish(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireProject(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		VersionID string `json:"versionId"`
+	}
+	_ = decode(r, &body)
+	slug, v, err := s.Store.Publish(r.Context(), p.ID, body.VersionID)
+	if err != nil || v == nil {
+		fail(w, 500, "发布失败："+fmt.Sprint(err))
+		return
+	}
+	base := s.PublicBaseURL
+	if base == "" {
+		scheme := "http"
+		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+			scheme = "https"
+		}
+		base = scheme + "://" + r.Host
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "slug": slug, "versionId": v.ID, "url": base + "/p/" + slug})
+}
+
+func (s *Server) published(w http.ResponseWriter, r *http.Request) {
+	slug := chi.URLParam(r, "slug")
+	p, err := s.Store.GetProjectBySlug(r.Context(), slug)
+	if err != nil || p == nil {
+		http.NotFound(w, r)
+		return
+	}
+	versionID := p.PublishedVersionID
+	if versionID == "" {
+		versionID = p.CurrentVersionID
+	}
+	v, err := s.Store.GetVersion(r.Context(), p.ID, versionID)
+	if err != nil || v == nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", shim.CSPHeader(true))
+	w.Header().Set("Cache-Control", "no-cache")
+	_, _ = io.WriteString(w, shim.Published(v.HTML, slug))
+}
+
+var collectionRE = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
+
+func (s *Server) projectRecords(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requireProject(w, r)
+	if !ok {
+		return
+	}
+	s.handleRecords(w, r, p.ID, true)
+}
+
+func (s *Server) appRecords(w http.ResponseWriter, r *http.Request) {
+	p, err := s.Store.GetProjectBySlug(r.Context(), chi.URLParam(r, "slug"))
+	if err != nil || p == nil {
+		fail(w, 404, "应用不存在")
+		return
+	}
+	s.handleRecords(w, r, p.ID, false)
+}
+
+type recordsBody struct {
+	Op         string         `json:"op"`
+	Collection string         `json:"collection"`
+	ID         string         `json:"id"`
+	Record     map[string]any `json:"record"`
+	Patch      map[string]any `json:"patch"`
+}
+
+func (s *Server) handleRecords(w http.ResponseWriter, r *http.Request, projectID string, requireSession bool) {
+	var body recordsBody
+	if err := decode(r, &body); err != nil {
+		fail(w, 400, "请求体不是合法 JSON")
+		return
+	}
+	if !collectionRE.MatchString(body.Collection) {
+		fail(w, 400, "集合名不合法")
+		return
+	}
+	switch body.Op {
+	case "list":
+		rows, err := s.Store.ListRecords(r.Context(), projectID, body.Collection)
+		if err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "data": rows})
+	case "create":
+		if len(body.Record) == 0 {
+			fail(w, 400, "记录不能为空")
+			return
+		}
+		if b, _ := json.Marshal(body.Record); len(b) > 32*1024 {
+			fail(w, 413, "单条记录超过 32KB")
+			return
+		}
+		row, err := s.Store.CreateRecord(r.Context(), projectID, body.Collection, body.Record)
+		if err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "data": row})
+	case "update":
+		if body.ID == "" || len(body.Patch) == 0 {
+			fail(w, 400, "缺少 id 或 patch")
+			return
+		}
+		row, err := s.Store.UpdateRecord(r.Context(), projectID, body.Collection, body.ID, body.Patch)
+		if err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
+		if row == nil {
+			fail(w, 404, "记录不存在")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "data": row})
+	case "remove":
+		if body.ID == "" {
+			fail(w, 400, "缺少 id")
+			return
+		}
+		ok, err := s.Store.DeleteRecord(r.Context(), projectID, body.Collection, body.ID)
+		if err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "data": ok})
+	default:
+		fail(w, 400, "未知操作")
+	}
+}
+
+func (s *Server) static(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, "/")
+	if path == "" {
+		path = "index.html"
+	}
+	file := filepath.Join(s.WebRoot, filepath.Clean(path))
+	if !strings.HasPrefix(file, filepath.Clean(s.WebRoot)) {
+		http.NotFound(w, r)
+		return
+	}
+	if st, err := os.Stat(file); err == nil && !st.IsDir() {
+		if strings.HasPrefix(path, "_next/") {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		}
+		http.ServeFile(w, r, file)
+		return
+	}
+	notFound := filepath.Join(s.WebRoot, "404.html")
+	if data, err := os.ReadFile(notFound); err == nil {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(404)
+		_, _ = w.Write(data)
+		return
+	}
+	http.NotFound(w, r)
+}

@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: atoms-full
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: atoms-db
+          property: connectionString
+      - key: WEB_ROOT
+        value: /app/web/out
+      - key: INTENT_ALLOW_DIRECT_TOOL
+        value: "1"
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: MODEL_GATEWAY_URL
+        sync: false
+
+databases:
+  - name: atoms-db
+    plan: free
+    databaseName: atoms
+    user: atoms

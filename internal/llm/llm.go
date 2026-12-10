@@ -1,0 +1,364 @@
+package llm
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"atoms-full/internal/model"
+)
+
+const systemPrompt = `你是 Atoms 的代码生成器。用户描述需求，你要输出一个可以直接运行的单文件 Web 应用。
+
+必须遵守以下契约，违反任何一条都算失败：
+1. 只输出一个 ` + "```html" + ` 代码块，从 <!DOCTYPE html> 开始，到 </html> 结束；代码块外不写任何解释。
+2. 单文件：CSS 写在 <style> 里，JS 写在 <script> 里。零外链：不引用 CDN、远程字体、远程图片；图标用内联 SVG，字体用系统字体栈。
+3. 数据只能通过平台注入的 window.atomData 读写，禁止使用 localStorage、IndexedDB 和 fetch。可用方法：
+   - window.atomData.list(collection) 返回 Promise<数组>
+   - window.atomData.create(collection, record) 返回 Promise<带 id 的记录>
+   - window.atomData.update(collection, id, patch) 返回 Promise<更新后的记录>
+   - window.atomData.remove(collection, id) 返回 Promise<true>
+   记录 id 由平台生成，前端不要自己造 id；集合名用英文小写，例如 "items"。
+3.1 需要当前时间、四则运算、随机数、唯一 id、字数统计时，用平台注入的 window.atoms.tools.call(name, args)，它返回 Promise，不要自己实现时间/计算逻辑，更不要发网络请求。可用工具：
+   - call("now", {timezone?}) 返回 {iso, human, weekday, timezone}，human 已经是可直接显示的中文时间字符串，不要传给 new Date()
+   - call("calc", {expression}) 返回 {expression, value}
+   - call("uuid") 返回 {id}
+   - call("rand_int", {min, max}) 返回 {value}
+   - call("text_stats", {text}) 返回 {chars, words, lines}
+   工具调用必须用 try/catch 包住，失败时降级到本地实现，保证页面还能用。
+4. 每个按钮都必须有真实的事件处理；DOM id 唯一；不写 TODO、不写占位文案、不写"功能开发中"。
+5. 生成的应用必须中文界面，适配手机宽度，具备空态、必填校验、删除确认。
+6. 体积控制在 60KB 以内，最多两个主视图（例如列表页 + 表单弹层）。
+
+设计要求：现代扁平风格，浅色背景，主色不超过两种，圆角 10px 左右，间距统一；不要使用 emoji 当图标；不要写营销文案，直接给能用的工具。
+
+代码要求：原生 JS + DOM API，不用框架；初始化时从 atomData.list 读取数据并渲染；所有写操作后重新渲染列表；表单提交后清空并关闭弹层；错误用页面内的提示条展示，不要 alert。`
+
+const patchSystemPrompt = `你是 Atoms 的增量代码修改器。用户给出一个已经跑通的单文件 HTML 应用和一句修改要求，你要输出最小改动补丁。
+
+输出格式（只能输出补丁块，不要输出整份 HTML，不要解释）：
+<<<<<<< SEARCH
+（原文里逐字出现的连续若干完整行，含原始缩进）
+=======
+（替换后的内容，可以是空，表示删除）
+>>>>>>> REPLACE
+
+硬性规则，违反任何一条都算失败：
+1. SEARCH 必须是原文里逐字存在的连续完整行，不能改写缩进、不能补空格、不能加省略号、不能只写片段行的半句；SEARCH 必须在原文里唯一出现，否则请多复制上下几行让它唯一。
+2. 只输出需要改动的块，未改动的代码一个字都不要复述。通常一个需求 1~4 个块就够。
+3. 新增内容：如果只是追加，SEARCH 写插入点前后的一两行原文，REPLACE 写原文再加新行；纯追加到 body 末尾允许 SEARCH 为空。
+4. 删除内容：REPLACE 留空。
+5. 多个块按从上到下的顺序给出；块与块之间不要重叠同一个位置。
+6. 不要用 markdown 代码块包裹整份文档；除补丁标记外不要输出任何自然语言。
+
+代码契约必须继续满足：单文件、零外链、数据只能走 window.atomData（禁止 localStorage / IndexedDB / fetch）、按钮必须有真实事件、中文界面、适配手机。需要时间/计算/随机数时可以调用 window.atoms.tools.call（同样禁止直接 fetch）。修改时不要破坏已有功能和已有 class/id，除非用户明确要求。`
+
+// ErrPatchUnsupported 表示当前模型配置不支持补丁模式。
+var ErrPatchUnsupported = errors.New("当前模型配置不支持补丁模式")
+
+type Client struct {
+	GatewayURL string
+	BaseURL    string
+	APIKey     string
+	Model      string
+}
+
+type gatewayArtifact struct {
+	HTML string `json:"html"`
+	Meta struct {
+		Chars int    `json:"chars"`
+		MS    int64  `json:"ms"`
+		Note  string `json:"note"`
+	} `json:"meta"`
+}
+
+type arkResponse struct {
+	Choices []struct {
+		Message struct {
+			Content any `json:"content"`
+		} `json:"message"`
+	} `json:"choices"`
+}
+
+func (c *Client) ModelName() string {
+	if c.Model != "" {
+		return c.Model
+	}
+	if c.GatewayURL != "" {
+		return "ark-gateway"
+	}
+	return "unknown"
+}
+
+// CanPatch 表示当前配置能否走真正的增量补丁模式。
+// 旧的最小版网关只会回整份 HTML，因此补丁模式必须直连模型。
+func (c *Client) CanPatch() bool {
+	return c.BaseURL != "" && c.APIKey != "" && c.Model != ""
+}
+
+// Patch 让模型只输出 SEARCH/REPLACE 补丁块，返回原始补丁文本。
+func (c *Client) Patch(ctx context.Context, requirement string, plan model.Plan, previousHTML string) (string, model.Meta, error) {
+	if !c.CanPatch() {
+		return "", model.Meta{}, ErrPatchUnsupported
+	}
+	started := time.Now()
+	user := "当前应用（这是唯一需要修改的文件）：\n\n" + previousHTML +
+		"\n\n修改要求：" + requirement +
+		"\n\n应用方案（仅供参考，不要整份重写）：\n" + planText(plan) +
+		"\n\n请只输出 SEARCH/REPLACE 补丁块。"
+	body := map[string]any{
+		"model":       c.Model,
+		"temperature": 0,
+		"max_tokens":  6000,
+		"stream":      false,
+		"messages": []map[string]string{
+			{"role": "system", "content": patchSystemPrompt},
+			{"role": "user", "content": user},
+		},
+	}
+	content, err := c.callChat(ctx, body)
+	if err != nil {
+		return "", model.Meta{}, err
+	}
+	return content, model.Meta{Chars: len(content), MS: time.Since(started).Milliseconds(), Model: c.ModelName()}, nil
+}
+
+func (c *Client) Generate(ctx context.Context, requirement string, plan model.Plan, previousHTML string) (string, model.Meta, error) {
+	started := time.Now()
+	if c.GatewayURL != "" {
+		html, chars, err := c.callGateway(ctx, requirement, plan, previousHTML)
+		if err != nil {
+			return "", model.Meta{}, err
+		}
+		return html, model.Meta{Chars: chars, MS: time.Since(started).Milliseconds(), Model: c.ModelName()}, nil
+	}
+	if c.BaseURL == "" || c.APIKey == "" || c.Model == "" {
+		return "", model.Meta{}, fmt.Errorf("缺少模型配置：MODEL_BASE_URL / MODEL_API_KEY / MODEL_NAME，或配置 MODEL_GATEWAY_URL")
+	}
+	content, err := c.callArk(ctx, requirement, plan, previousHTML)
+	if err != nil {
+		return "", model.Meta{}, err
+	}
+	return content, model.Meta{Chars: len(content), MS: time.Since(started).Milliseconds(), Model: c.ModelName()}, nil
+}
+
+func planText(plan model.Plan) string {
+	var b strings.Builder
+	b.WriteString("标题：" + plan.Title + "\n")
+	b.WriteString("摘要：" + plan.Summary + "\n")
+	if len(plan.Entities) > 0 {
+		b.WriteString("数据实体：\n")
+		for _, e := range plan.Entities {
+			b.WriteString("- " + e.Name + "：" + strings.Join(e.Fields, "、") + "\n")
+		}
+	}
+	if len(plan.Views) > 0 {
+		b.WriteString("页面：" + strings.Join(plan.Views, "、") + "\n")
+	}
+	b.WriteString("设计：" + plan.Design + "\n")
+	if plan.Skill != "" {
+		b.WriteString("技能包：" + plan.Skill + "\n")
+	}
+	if plan.SkillHints != "" {
+		b.WriteString("技能要点：" + plan.SkillHints + "\n")
+	}
+	return b.String()
+}
+
+func (c *Client) callGateway(ctx context.Context, requirement string, plan model.Plan, previousHTML string) (string, int, error) {
+	toolHint := "\n\n平台能力：页面里已经注入 window.atomData（数据读写）和 window.atoms.tools.call(name, args)（实时能力，返回 Promise）。" +
+		"需要当前时间、四则运算、随机数、唯一 id、字数统计时，必须调用 window.atoms.tools.call，不要自己实现，也不要发网络请求；调用要 try/catch，失败时降级到本地实现。" +
+		"可用工具：now({timezone?})、calc({expression})、uuid()、rand_int({min,max})、text_stats({text})。now 返回的 human 字段是可直接显示的中文时间字符串，不要再套 new Date()。"
+	reqText := requirement
+	if previousHTML != "" {
+		reqText = "修改要求：" + requirement + "\n\n已确认方案：\n" + planText(plan) + toolHint
+	} else {
+		reqText = "需求：" + requirement + "\n\n已确认方案：\n" + planText(plan) + "\n请严格按方案生成。" + toolHint
+	}
+	body := map[string]any{
+		"requirement": reqText,
+		"appKey":      "atoms-full",
+	}
+	if previousHTML != "" {
+		body["previousHtml"] = previousHTML
+	}
+	raw, _ := json.Marshal(body)
+	client := &http.Client{Timeout: 150 * time.Second}
+	var lastErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.GatewayURL, bytes.NewReader(raw))
+		if err != nil {
+			return "", 0, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("模型网关请求失败：%w", err)
+			if attempt < 3 && waitGateway(ctx) {
+				continue
+			}
+			return "", 0, lastErr
+		}
+		if resp.StatusCode != http.StatusOK {
+			text, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			resp.Body.Close()
+			lastErr = fmt.Errorf("模型网关返回 %d：%s", resp.StatusCode, strings.TrimSpace(string(text)))
+			if attempt < 3 && waitGateway(ctx) {
+				continue
+			}
+			return "", 0, lastErr
+		}
+		if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
+			var wake struct {
+				Status  string `json:"status"`
+				Message string `json:"message"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&wake)
+			resp.Body.Close()
+			lastErr = fmt.Errorf("模型网关返回 %s：%s", wake.Status, wake.Message)
+			if attempt < 3 && waitGateway(ctx) {
+				continue
+			}
+			return "", 0, lastErr
+		}
+		html, chars, err := parseGatewaySSE(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			lastErr = err
+			if attempt < 3 && waitGateway(ctx) {
+				continue
+			}
+			return "", 0, err
+		}
+		return html, chars, nil
+	}
+	return "", 0, lastErr
+}
+
+func waitGateway(ctx context.Context) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(2 * time.Second):
+		return true
+	}
+}
+
+func parseGatewaySSE(body io.Reader) (string, int, error) {
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 1024), 1024*1024)
+	var event, data string
+	var artifact *gatewayArtifact
+	var gatewayErr string
+	consume := func() {
+		if data == "" {
+			return
+		}
+		switch event {
+		case "artifact":
+			var a gatewayArtifact
+			if err := json.Unmarshal([]byte(data), &a); err == nil {
+				artifact = &a
+			}
+		case "error":
+			var e struct {
+				Message string `json:"message"`
+			}
+			if err := json.Unmarshal([]byte(data), &e); err == nil {
+				gatewayErr = e.Message
+			}
+		}
+	}
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			consume()
+			event, data = "", ""
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			event = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		} else if strings.HasPrefix(line, "data:") {
+			data += strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		}
+	}
+	consume()
+	if err := scanner.Err(); err != nil {
+		return "", 0, err
+	}
+	if artifact == nil {
+		if gatewayErr != "" {
+			return "", 0, fmt.Errorf("%s", gatewayErr)
+		}
+		return "", 0, fmt.Errorf("模型网关没有返回 artifact")
+	}
+	return artifact.HTML, artifact.Meta.Chars, nil
+}
+
+func (c *Client) callArk(ctx context.Context, requirement string, plan model.Plan, previousHTML string) (string, error) {
+	user := "需求：" + requirement + "\n\n已确认方案：\n" + planText(plan) + "\n请直接生成应用。"
+	if previousHTML != "" {
+		user = "这是上一版应用的完整 HTML：\n\n" + previousHTML + "\n\n修改要求：" + requirement + "\n\n已确认方案：\n" + planText(plan) + "\n请输出修改后的完整 HTML，未要求改动的部分保持原样。"
+	}
+	body := map[string]any{
+		"model":       c.Model,
+		"temperature": 0.2,
+		"max_tokens":  8000,
+		"stream":      false,
+		"messages": []map[string]string{
+			{"role": "system", "content": systemPrompt},
+			{"role": "user", "content": user},
+		},
+	}
+	return c.callChat(ctx, body)
+}
+
+func (c *Client) callChat(ctx context.Context, body map[string]any) (string, error) {
+	raw, _ := json.Marshal(body)
+	url := strings.TrimRight(c.BaseURL, "/") + "/chat/completions"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	client := &http.Client{Timeout: 150 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("模型接口请求失败：%w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		text, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return "", fmt.Errorf("模型接口返回 %d：%s", resp.StatusCode, strings.TrimSpace(string(text)))
+	}
+	var data arkResponse
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		return "", err
+	}
+	if len(data.Choices) == 0 {
+		return "", fmt.Errorf("模型返回为空")
+	}
+	switch content := data.Choices[0].Message.Content.(type) {
+	case string:
+		return content, nil
+	case []any:
+		var b strings.Builder
+		for _, part := range content {
+			if m, ok := part.(map[string]any); ok {
+				if text, ok := m["text"].(string); ok {
+					b.WriteString(text)
+				}
+			}
+		}
+		return b.String(), nil
+	}
+	return "", fmt.Errorf("模型返回里没有可用的正文")
+}

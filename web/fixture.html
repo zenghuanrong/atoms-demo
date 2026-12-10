@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>客户跟进台账</title>
+<style>
+:root{--bg:#f5f7fb;--card:#fff;--ink:#19202b;--muted:#6f7a8d;--line:#e3e8f0;--brand:#5667f5;--brand2:#7b8cff;--ok:#0f9d76;--warn:#c88419;--danger:#d64555;--radius:12px}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif}
+.page{max-width:1040px;margin:0 auto;padding:28px 20px 60px}
+.hero{display:flex;gap:16px;align-items:flex-end;justify-content:space-between;margin-bottom:20px}
+.brandline{display:flex;align-items:center;gap:9px;color:var(--brand);font-size:12px;font-weight:700;letter-spacing:.08em}
+.branddot{width:9px;height:9px;border-radius:50%;background:var(--brand);box-shadow:0 0 0 4px #e7e9ff}
+h1{font-size:26px;line-height:1.2;margin:8px 0 5px;letter-spacing:-.03em}
+.sub{color:var(--muted);font-size:13px;margin:0}
+.primary{border:0;border-radius:9px;background:var(--brand);color:#fff;padding:10px 15px;font-size:13px;font-weight:650;cursor:pointer;box-shadow:0 7px 18px rgba(86,103,245,.24)}
+.primary:hover{background:#4657e6}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:11px;margin:18px 0}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:14px 15px}
+.stat .k{color:var(--muted);font-size:11px;letter-spacing:.04em}
+.stat .v{font-size:20px;font-weight:750;margin-top:5px}
+.toolbar{display:flex;gap:9px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
+.search{flex:1;min-width:180px;position:relative}
+.search input{width:100%;border:1px solid var(--line);background:var(--card);border-radius:9px;padding:10px 12px 10px 34px;font-size:13px;outline:0}
+.search input:focus{border-color:#9aa5ff;box-shadow:0 0 0 3px #eef0ff}
+.search svg{position:absolute;left:11px;top:11px;width:15px;height:15px;fill:#9aa3b5}
+select{border:1px solid var(--line);background:var(--card);border-radius:9px;padding:10px 11px;font-size:13px;outline:0;color:var(--ink)}
+.tablewrap{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+table{width:100%;border-collapse:collapse;font-size:13px}
+thead th{text-align:left;color:var(--muted);font-weight:600;font-size:11px;letter-spacing:.05em;padding:12px 14px;background:#fafbfe;border-bottom:1px solid var(--line);white-space:nowrap}
+tbody td{padding:13px 14px;border-bottom:1px solid #eef1f6;vertical-align:middle}
+tbody tr:last-child td{border-bottom:0}
+tbody tr:hover{background:#fafbff}
+.name{font-weight:650}
+.owner{color:var(--muted);font-size:12px;margin-top:2px}
+.amount{font-variant-numeric:tabular-nums;font-weight:650}
+.stage{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:4px 9px;font-size:11px;font-weight:600;white-space:nowrap}
+.stage.lead{color:#6a5b1f;background:#fff5d7}
+.stage.proposal{color:#215a8a;background:#e7f2ff}
+.stage.won{color:#0b6b50;background:#e2f7ef}
+.stage.lost{color:#9a2636;background:#ffecef}
+.actions{display:flex;gap:6px;justify-content:flex-end}
+.mini{border:1px solid var(--line);background:#fff;border-radius:7px;padding:6px 9px;font-size:11px;color:#566174;cursor:pointer}
+.mini:hover{border-color:#b9c1d4;color:var(--ink)}
+.mini.danger{color:var(--danger)}
+.empty{padding:46px 20px;text-align:center;color:var(--muted)}
+.empty .mark{width:44px;height:44px;border-radius:13px;background:#eef0ff;color:var(--brand);display:grid;place-items:center;margin:0 auto 10px;font-weight:750}
+.empty strong{display:block;color:var(--ink);font-size:14px;margin-bottom:5px}
+.modal{position:fixed;inset:0;background:rgba(20,26,38,.42);display:none;align-items:center;justify-content:center;padding:18px;z-index:20}
+.modal.open{display:flex}
+.sheet{width:min(520px,100%);background:#fff;border-radius:15px;box-shadow:0 24px 70px rgba(18,25,40,.25);padding:20px}
+.sheet h2{font-size:18px;margin:0 0 4px}
+.sheet .hint{color:var(--muted);font-size:12px;margin:0 0 16px}
+.formgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.field{display:grid;gap:5px}
+.field.full{grid-column:1/-1}
+.field label{font-size:11px;color:var(--muted);font-weight:600}
+.field input,.field select,.field textarea{width:100%;border:1px solid var(--line);border-radius:8px;padding:9px 10px;font-size:13px;outline:0;background:#fbfcff}
+.field input:focus,.field select:focus,.field textarea:focus{border-color:#9aa5ff;box-shadow:0 0 0 3px #eef0ff}
+.err{display:none;background:#fff0f2;color:#9a2636;border:1px solid #ffd5db;border-radius:8px;padding:8px 10px;font-size:12px;margin-top:12px}
+.err.show{display:block}
+.sheetfoot{display:flex;justify-content:flex-end;gap:8px;margin-top:17px}
+.ghost{border:1px solid var(--line);background:#fff;border-radius:8px;padding:9px 13px;font-size:12px;color:#566174;cursor:pointer}
+.toast{position:fixed;left:50%;bottom:25px;transform:translateX(-50%);background:#19202b;color:#fff;border-radius:8px;padding:9px 13px;font-size:12px;opacity:0;pointer-events:none;transition:.2s}
+.toast.show{opacity:1}
+@media(max-width:700px){.page{padding:20px 13px 40px}.hero{align-items:flex-start;flex-direction:column}.stats{grid-template-columns:1fr 1fr}.tablewrap{overflow:auto}thead th:nth-child(4),tbody td:nth-child(4){display:none}.formgrid{grid-template-columns:1fr}h1{font-size:22px}}
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="hero">
+    <div>
+      <div class="brandline"><span class="branddot"></span>ATOMS · 客户台账</div>
+      <h1>客户跟进台账</h1>
+      <p class="sub">把每一次跟进放在同一个地方，别让机会悄悄过期。</p>
+    </div>
+    <button class="primary" id="addBtn" type="button">+ 新增客户</button>
+  </div>
+
+  <div class="stats">
+    <div class="stat"><div class="k">全部客户</div><div class="v" id="statTotal">0</div></div>
+    <div class="stat"><div class="k">跟进中</div><div class="v" id="statActive">0</div></div>
+    <div class="stat"><div class="k">预计金额</div><div class="v" id="statAmount">¥0</div></div>
+  </div>
+
+  <div class="toolbar">
+    <div class="search">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13Zm0 2a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9Zm5.7 10.3 4.3 4.3-1.4 1.4-4.3-4.3 1.4-1.4Z"/></svg>
+      <input id="search" type="search" placeholder="搜索客户名称、负责人…" autocomplete="off">
+    </div>
+    <select id="stageFilter" aria-label="按阶段筛选">
+      <option value="all">全部阶段</option>
+      <option value="lead">线索</option>
+      <option value="proposal">方案中</option>
+      <option value="won">已成交</option>
+      <option value="lost">已流失</option>
+    </select>
+  </div>
+
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>客户</th><th>阶段</th><th>预计金额</th><th>下次跟进</th><th style="text-align:right">操作</th></tr></thead>
+      <tbody id="list"></tbody>
+    </table>
+    <div class="empty" id="empty" style="display:none">
+      <div class="mark">◇</div>
+      <strong id="emptyTitle">还没有客户</strong>
+      <span id="emptyCopy">点右上角「新增客户」，把第一个机会记下来。</span>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+  <div class="sheet">
+    <h2 id="modalTitle">新增客户</h2>
+    <p class="hint">记录关键信息，下一次跟进就不会忘。</p>
+    <form id="form">
+      <div class="formgrid">
+        <div class="field full"><label for="fieldName">客户名称</label><input id="fieldName" required maxlength="40" placeholder="例如：星河科技"></div>
+        <div class="field"><label for="fieldStage">阶段</label><select id="fieldStage"><option value="lead">线索</option><option value="proposal">方案中</option><option value="won">已成交</option><option value="lost">已流失</option></select></div>
+        <div class="field"><label for="fieldOwner">负责人</label><input id="fieldOwner" maxlength="20" placeholder="例如：小杨"></div>
+        <div class="field"><label for="fieldAmount">预计金额（元）</label><input id="fieldAmount" type="number" min="0" step="100" placeholder="0"></div>
+        <div class="field"><label for="fieldNext">下次跟进</label><input id="fieldNext" type="date"></div>
+      </div>
+      <div class="err" id="formErr"></div>
+      <div class="sheetfoot">
+        <button class="ghost" id="cancelBtn" type="button">取消</button>
+        <button class="primary" type="submit" id="saveBtn">保存客户</button>
+      </div>
+    </form>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  var state = { customers: [], query: "", stage: "all", editing: "" };
+  var stageNames = { lead: "线索", proposal: "方案中", won: "已成交", lost: "已流失" };
+
+  function $(id) { return document.getElementById(id); }
+  function escapeHtml(value) {
+    return String(value == null ? "" : value).replace(/[&<>"']/g, function (ch) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch];
+    });
+  }
+  function money(value) {
+    var n = Number(value || 0);
+    return "¥" + n.toLocaleString("zh-CN", { maximumFractionDigits: 0 });
+  }
+  function toast(text) {
+    var el = $("toast");
+    el.textContent = text;
+    el.classList.add("show");
+    window.clearTimeout(toast.timer);
+    toast.timer = window.setTimeout(function () { el.classList.remove("show"); }, 1800);
+  }
+  function currentList() {
+    var q = state.query.trim().toLowerCase();
+    return state.customers.filter(function (item) {
+      var text = (item.name + " " + item.owner).toLowerCase();
+      var hitQuery = !q || text.indexOf(q) >= 0;
+      var hitStage = state.stage === "all" || item.stage === state.stage;
+      return hitQuery && hitStage;
+    });
+  }
+  function render() {
+    var total = state.customers.length;
+    var active = state.customers.filter(function (item) { return item.stage === "lead" || item.stage === "proposal"; }).length;
+    var amount = state.customers.reduce(function (sum, item) { return sum + Number(item.amount || 0); }, 0);
+    $("statTotal").textContent = total;
+    $("statActive").textContent = active;
+    $("statAmount").textContent = money(amount);
+    var rows = currentList();
+    var list = $("list");
+    list.innerHTML = rows.map(function (item) {
+      var stage = stageNames[item.stage] || "线索";
+      return "<tr>" +
+        "<td><div class=\"name\">" + escapeHtml(item.name) + "</div><div class=\"owner\">" + escapeHtml(item.owner || "未分配") + "</div></td>" +
+        "<td><span class=\"stage " + escapeHtml(item.stage) + "\">" + stage + "</span></td>" +
+        "<td class=\"amount\">" + money(item.amount) + "</td>" +
+        "<td>" + escapeHtml(item.next || "待安排") + "</td>" +
+        "<td><div class=\"actions\"><button class=\"mini\" data-edit=\"" + escapeHtml(item.id) + "\" type=\"button\">编辑</button><button class=\"mini danger\" data-remove=\"" + escapeHtml(item.id) + "\" type=\"button\">删除</button></div></td>" +
+        "</tr>";
+    }).join("");
+    var empty = $("empty");
+    empty.style.display = rows.length ? "none" : "block";
+    if (!rows.length && total) {
+      $("emptyTitle").textContent = "没有匹配的客户";
+      $("emptyCopy").textContent = "换个关键词，或者把阶段筛选切回「全部」。";
+    } else {
+      $("emptyTitle").textContent = "还没有客户";
+      $("emptyCopy").textContent = "点右上角「新增客户」，把第一个机会记下来。";
+    }
+    Array.prototype.forEach.call(list.querySelectorAll("[data-edit]"), function (button) {
+      button.addEventListener("click", function () { openForm(button.getAttribute("data-edit")); });
+    });
+    Array.prototype.forEach.call(list.querySelectorAll("[data-remove]"), function (button) {
+      button.addEventListener("click", function () { removeCustomer(button.getAttribute("data-remove")); });
+    });
+  }
+  function openForm(id) {
+    state.editing = id || "";
+    var item = state.customers.find(function (entry) { return entry.id === id; }) || {};
+    $("modalTitle").textContent = id ? "编辑客户" : "新增客户";
+    $("fieldName").value = item.name || "";
+    $("fieldStage").value = item.stage || "lead";
+    $("fieldOwner").value = item.owner || "";
+    $("fieldAmount").value = item.amount || "";
+    $("fieldNext").value = item.next || "";
+    $("formErr").classList.remove("show");
+    $("modal").classList.add("open");
+    window.setTimeout(function () { $("fieldName").focus(); }, 80);
+  }
+  function closeForm() {
+    $("modal").classList.remove("open");
+    state.editing = "";
+  }
+  async function load() {
+    try {
+      state.customers = await window.atomData.list("customers");
+      render();
+    } catch (error) {
+      toast(error && error.message ? error.message : "数据加载失败");
+    }
+  }
+  async function removeCustomer(id) {
+    var item = state.customers.find(function (entry) { return entry.id === id; });
+    if (!item || !window.confirm("删除「" + item.name + "」？这项操作不能撤销。")) return;
+    try {
+      await window.atomData.remove("customers", id);
+      await load();
+      toast("已删除");
+    } catch (error) {
+      toast("删除失败，请重试");
+    }
+  }
+  $("search").addEventListener("input", function (event) {
+    state.query = event.target.value;
+    render();
+  });
+  $("stageFilter").addEventListener("change", function (event) {
+    state.stage = event.target.value;
+    render();
+  });
+  $("addBtn").addEventListener("click", function () { openForm(""); });
+  $("cancelBtn").addEventListener("click", closeForm);
+  $("modal").addEventListener("click", function (event) {
+    if (event.target === $("modal")) closeForm();
+  });
+  $("form").addEventListener("submit", async function (event) {
+    event.preventDefault();
+    var name = $("fieldName").value.trim();
+    if (!name) {
+      $("formErr").textContent = "客户名称不能为空。";
+      $("formErr").classList.add("show");
+      return;
+    }
+    var patch = {
+      name: name,
+      stage: $("fieldStage").value,
+      owner: $("fieldOwner").value.trim(),
+      amount: Number($("fieldAmount").value || 0),
+      next: $("fieldNext").value
+    };
+    $("saveBtn").disabled = true;
+    try {
+      if (state.editing) await window.atomData.update("customers", state.editing, patch);
+      else await window.atomData.create("customers", patch);
+      closeForm();
+      await load();
+      toast(state.editing ? "已保存" : "客户已添加");
+    } catch (error) {
+      $("formErr").textContent = error && error.message ? error.message : "保存失败，请重试。";
+      $("formErr").classList.add("show");
+    } finally {
+      $("saveBtn").disabled = false;
+    }
+  });
+  window.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && $("modal").classList.contains("open")) closeForm();
+  });
+  load();
+})();
+</script>
+</body>
+</html>

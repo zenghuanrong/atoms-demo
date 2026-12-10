@@ -1,0 +1,217 @@
+package graph
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/cloudwego/eino/compose"
+
+	"atoms-full/internal/htmlex"
+	"atoms-full/internal/llm"
+	"atoms-full/internal/model"
+	"atoms-full/internal/patch"
+	"atoms-full/internal/shim"
+	"atoms-full/internal/store"
+	"atoms-full/internal/validate"
+)
+
+// PatchService 负责增量修改：模型只输出 SEARCH/REPLACE 补丁块，
+// 后端把它应用到上一版 HTML，先给出 diff 让用户确认，再落版本。
+type PatchService struct {
+	Store *store.Store
+	LLM   *llm.Client
+	run   compose.Runnable[string, *model.Result]
+}
+
+func NewPatch(ctx context.Context, st *store.Store, client *llm.Client) (*PatchService, error) {
+	s := &PatchService{Store: st, LLM: client}
+	g := compose.NewGraph[string, *model.Result]()
+	if err := g.AddLambdaNode("patch", compose.InvokableLambda(s.patchNode)); err != nil {
+		return nil, err
+	}
+	if err := g.AddLambdaNode("apply", compose.InvokableLambda(s.applyNode)); err != nil {
+		return nil, err
+	}
+	if err := g.AddEdge(compose.START, "patch"); err != nil {
+		return nil, err
+	}
+	if err := g.AddEdge("patch", "apply"); err != nil {
+		return nil, err
+	}
+	if err := g.AddEdge("apply", compose.END); err != nil {
+		return nil, err
+	}
+	r, err := g.Compile(ctx,
+		compose.WithCheckPointStore(st),
+		compose.WithInterruptBeforeNodes([]string{"apply"}),
+		compose.WithGraphName("atoms_patch"),
+	)
+	if err != nil {
+		return nil, err
+	}
+	s.run = r
+	return s, nil
+}
+
+func (s *PatchService) patchNode(ctx context.Context, requirement string) (string, error) {
+	rid := runID(ctx)
+	run, err := s.Store.GetRun(ctx, rid)
+	if err != nil {
+		return "", err
+	}
+	if run == nil {
+		return "", fmt.Errorf("run not found")
+	}
+	plan := run.Plan
+	if plan == nil {
+		return "", fmt.Errorf("缺少已确认方案")
+	}
+	project, err := s.Store.GetProjectByID(ctx, run.ProjectID)
+	if err != nil || project == nil || project.CurrentVersionID == "" {
+		return "", fmt.Errorf("项目还没有可修改的版本")
+	}
+	previous, err := s.Store.GetVersion(ctx, run.ProjectID, project.CurrentVersionID)
+	if err != nil || previous == nil {
+		return "", fmt.Errorf("上一版内容读取失败")
+	}
+	prevHTML := previous.HTML
+
+	emit(ctx, "step", map[string]any{"stage": "patch", "label": "正在定位要改的代码"})
+	candidate, strategy, note := "", "patch", ""
+	if s.LLM.CanPatch() {
+		out, perr := s.tryPatch(ctx, requirement, *plan, prevHTML)
+		if perr != nil {
+			note = "补丁没能落到原文（" + perr.Error() + "），已改用整份重写"
+		} else if check := validate.Validate(out, *plan); !check.OK {
+			note = "补丁结果没通过校验：" + validate.ErrorText(check)
+		} else {
+			candidate = out
+		}
+	} else {
+		note = "当前模型通道只能整份返回，这次按整份重写生成候选，下面是差异"
+	}
+
+	if candidate == "" {
+		strategy = "rewrite"
+		emit(ctx, "step", map[string]any{"stage": "rewrite", "label": "改为整体重写（保留校验）"})
+		raw, _, gerr := s.LLM.Generate(ctx, requirement, *plan, prevHTML)
+		if gerr != nil {
+			return "", gerr
+		}
+		html, _, xerr := htmlex.Extract(raw)
+		if xerr != nil {
+			return "", xerr
+		}
+		html = htmlex.StripGatewayShim(html)
+		check := validate.Validate(html, *plan)
+		if !check.OK {
+			return "", fmt.Errorf("生成物未通过校验：%s", validate.ErrorText(check))
+		}
+		candidate = html
+
+	}
+
+	hunks := patch.Diff(prevHTML, candidate, 3)
+	if err := s.Store.SetRunCandidate(ctx, rid, candidate, strategy, note, hunks); err != nil {
+		return "", err
+	}
+	_ = s.Store.SetRunPlan(ctx, rid, *plan, "awaiting_apply")
+	emit(ctx, "diff", map[string]any{
+		"runId":       rid,
+		"mode":        strategy,
+		"note":        note,
+		"hunks":       hunks,
+		"chars":       len(candidate),
+		"prevChars":   len(prevHTML),
+		"previewHtml": shim.Preview(candidate, run.ProjectID),
+	})
+	return candidate, nil
+}
+
+func (s *PatchService) tryPatch(ctx context.Context, requirement string, plan model.Plan, prevHTML string) (string, error) {
+	raw, meta, err := s.LLM.Patch(ctx, requirement, plan, prevHTML)
+	if err != nil {
+		return "", err
+	}
+	blocks, err := patch.Parse(raw)
+	if err != nil {
+		return "", err
+	}
+	out, err := patch.Apply(prevHTML, blocks)
+	if err != nil {
+		return "", err
+	}
+	emit(ctx, "step", map[string]any{
+		"stage": "apply",
+		"label": fmt.Sprintf("模型只改了 %d 处，补丁文本 %d 字符", len(blocks), meta.Chars),
+	})
+	return out, nil
+}
+
+func (s *PatchService) applyNode(ctx context.Context, candidate string) (*model.Result, error) {
+	rid := runID(ctx)
+	run, err := s.Store.GetRun(ctx, rid)
+	if err != nil {
+		return nil, err
+	}
+	if run == nil {
+		return nil, fmt.Errorf("run not found")
+	}
+	plan := run.Plan
+	if plan == nil {
+		return nil, fmt.Errorf("缺少方案")
+	}
+	stored, strategy, _, _, gerr := s.Store.GetRunCandidate(ctx, rid)
+	if gerr != nil {
+		return nil, gerr
+	}
+	if strings.TrimSpace(candidate) == "" {
+		if stored == "" {
+			return nil, fmt.Errorf("没有可应用的候选版本")
+		}
+		candidate = stored
+	}
+	check := validate.Validate(candidate, *plan)
+	if !check.OK {
+		return nil, fmt.Errorf("最终校验未通过：%s", validate.ErrorText(check))
+	}
+	emit(ctx, "step", map[string]any{"stage": "persist", "label": "正在保存为新版本"})
+	version, err := s.Store.CreateVersion(ctx, run.ProjectID, *plan, candidate, "增量修改 v", s.LLM.ModelName())
+	if err != nil {
+		return nil, err
+	}
+	_ = s.Store.SetRunStatus(ctx, rid, "done", "")
+	_ = s.Store.Delete(ctx, rid)
+	_, _ = s.Store.AppendMessage(ctx, run.ProjectID, "assistant", "artifact", map[string]any{
+		"versionId": version.ID,
+		"seq":       version.Seq,
+		"chars":     version.Chars,
+	})
+	result := &model.Result{VersionID: version.ID, HTML: candidate, Meta: model.Meta{Chars: len(candidate), Model: s.LLM.ModelName()}}
+	emit(ctx, "artifact", map[string]any{
+		"runId":       rid,
+		"versionId":   version.ID,
+		"seq":         version.Seq,
+		"html":        candidate,
+		"previewHtml": shim.Preview(candidate, run.ProjectID),
+		"meta": map[string]any{
+			"chars":    len(candidate),
+			"mode":     strategy,
+			"model": s.LLM.ModelName(),
+		},
+	})
+	return result, nil
+}
+
+func (s *PatchService) Invoke(ctx context.Context, runIDValue string, emitFn EmitFunc, requirement string) error {
+	ctx = WithRun(ctx, runIDValue, emitFn)
+	_, err := s.run.Invoke(ctx, requirement, compose.WithCheckPointID(runIDValue))
+	return err
+}
+
+func (s *PatchService) Resume(ctx context.Context, runIDValue string, emitFn EmitFunc, requirement string) error {
+	ctx = WithRun(ctx, runIDValue, emitFn)
+	_, err := s.run.Invoke(compose.Resume(ctx), requirement, compose.WithCheckPointID(runIDValue))
+	return err
+}

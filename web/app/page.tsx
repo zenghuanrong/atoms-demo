@@ -1,0 +1,1265 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { api, getSessionId, postSSE, streamSSE } from "@/lib/api";
+import { injectPreview } from "@/lib/preview";
+import type { Entity, Message, Plan, Project, Version, Workspace } from "@/lib/types";
+
+type Phase = "idle" | "planning" | "confirm" | "generating" | "review" | "applying" | "done" | "error";
+type Step = { label: string; stage?: string; done?: boolean };
+type DiffLine = { type: string; text: string };
+type DiffHunk = { oldStart: number; newStart: number; lines: DiffLine[] };
+type IntentInfo = {
+  kind: string;
+  action?: string;
+  label?: string;
+  skill?: string;
+  skillName?: string;
+  tools?: string[];
+  slots?: Record<string, string>;
+  confidence?: number;
+  reason?: string;
+  hint?: string;
+  examples?: string[];
+};
+type ToolInfo = { name: string; ok?: boolean; ms?: number; data?: any; text?: string };
+
+const INTENT_LABEL: Record<string, string> = {
+  new_app: "新建应用",
+  modify_app: "增量修改",
+  tool_call: "直接调工具",
+  ask: "提问",
+  clarify: "需要补充",
+};
+
+function describeTool(name: string, data: any): string {
+  if (!data) return "工具已执行";
+  if (name === "now" && data.human) return `现在是 ${data.human}（${data.weekday}，${data.timezone}）。`;
+  if (name === "calc" && data.value !== undefined) return `${data.expression} = ${data.value}`;
+  if (name === "uuid" && data.id) return `生成的 id：${data.id}`;
+  if (name === "rand_int" && data.value !== undefined) return `随机数：${data.value}`;
+  if (name === "text_stats") return `字符 ${data.chars} 个，去空白 ${data.noSpace} 个，行 ${data.lines}。`;
+  return JSON.stringify(data);
+}
+
+const TEMPLATES = [
+  {
+    title: "客户跟进台账",
+    desc: "负责人、阶段、金额、下次跟进",
+    requirement:
+      "做一个客户跟进台账，字段有客户名称、阶段、负责人、预计金额、下次跟进时间；支持搜索和按阶段筛选。",
+  },
+  {
+    title: "个人待办清单",
+    desc: "新增、勾选完成、按状态过滤",
+    requirement:
+      "做一个个人待办清单，可以新增待办、勾选完成、删除；支持按全部、未完成、已完成过滤。",
+  },
+  {
+    title: "周末开销记账",
+    desc: "记一笔、看总额、按分类统计",
+    requirement:
+      "做一个周末开销记账应用，可以记录金额、分类、备注和日期；顶部显示总支出，支持按分类查看。",
+  },
+];
+
+const STAGE_LABEL: Record<string, string> = {
+  plan: "拆解需求，生成方案",
+  generate: "写代码",
+  validate: "校验与保存",
+  done: "完成",
+};
+
+function clonePlan(plan: Plan): Plan {
+  return {
+    ...plan,
+    entities: (plan.entities || []).map((entity) => ({
+      name: entity.name,
+      fields: [...(entity.fields || [])],
+    })),
+    views: [...(plan.views || [])],
+  };
+}
+
+function formatDate(value: string): string {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" });
+}
+
+function versionLabel(version: Version): string {
+  return `v${version.seq}`;
+}
+
+function messageText(message: Message): string {
+  const payload = message.payload;
+  if (typeof payload === "string") return payload;
+  if (payload?.text) return payload.text;
+  if (payload?.message) return payload.message;
+  return "";
+}
+
+function PlanSummary({ plan }: { plan: Plan }) {
+  return (
+    <div className="message-bubble" style={{ maxWidth: "100%" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 7 }}>
+        <span className="chip good">{plan.kind === "data" ? "数据应用" : "交互应用"}</span>
+        <strong style={{ color: "var(--text)", fontSize: 12 }}>{plan.title}</strong>
+      </div>
+      <div style={{ color: "var(--muted)", lineHeight: 1.75 }}>
+        {plan.summary}
+        {plan.entities?.length ? (
+          <div style={{ marginTop: 6, color: "var(--dim)" }}>
+            {plan.entities.map((entity) => `${entity.name}：${entity.fields.join("、")}`).join("；")}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function PlanEditor({
+  plan,
+  onChange,
+  onConfirm,
+  onRegenerate,
+  disabled,
+}: {
+  plan: Plan;
+  onChange: (plan: Plan) => void;
+  onConfirm: () => void;
+  onRegenerate: () => void;
+  disabled: boolean;
+}) {
+  const set = (patch: Partial<Plan>) => onChange({ ...plan, ...patch });
+  const setEntity = (index: number, patch: Partial<Entity>) => {
+    const entities = plan.entities.map((entity, i) => (i === index ? { ...entity, ...patch } : entity));
+    onChange({ ...plan, entities });
+  };
+  const addEntity = () => {
+    onChange({ ...plan, entities: [...plan.entities, { name: "新实体", fields: ["名称"] }] });
+  };
+  const removeEntity = (index: number) => {
+    onChange({ ...plan, entities: plan.entities.filter((_, i) => i !== index) });
+  };
+
+  return (
+    <div className="plan-card">
+      <div className="plan-head">
+        <span className="plan-icon">方</span>
+        <span className="plan-head-title">方案确认</span>
+        <span className="plan-hint">确认后调用模型写代码</span>
+      </div>
+      <div className="plan-fields">
+        <div className="field">
+          <label className="field-label">应用名称</label>
+          <input value={plan.title} onChange={(event) => set({ title: event.target.value })} />
+        </div>
+        <div className="field">
+          <label className="field-label">一句话说明</label>
+          <textarea value={plan.summary} onChange={(event) => set({ summary: event.target.value })} />
+        </div>
+        {plan.kind === "data" ? (
+          <div className="field">
+            <div className="entity-head">
+              <span className="field-label">数据表与字段</span>
+              <button className="mini-btn" onClick={addEntity} type="button">
+                + 表
+              </button>
+            </div>
+            <div style={{ display: "grid", gap: 7 }}>
+              {plan.entities.map((entity, index) => (
+                <div className="entity-block" key={`${entity.name}-${index}`}>
+                  <div className="entity-head">
+                    <input
+                      aria-label="实体名称"
+                      value={entity.name}
+                      onChange={(event) => setEntity(index, { name: event.target.value })}
+                      style={{
+                        flex: 1,
+                        border: "1px solid var(--line)",
+                        background: "rgba(8,9,13,0.55)",
+                        borderRadius: 7,
+                        padding: "6px 8px",
+                        fontSize: 11.5,
+                      }}
+                    />
+                    <button className="mini-btn" type="button" onClick={() => removeEntity(index)}>
+                      删除
+                    </button>
+                  </div>
+                  <input
+                    aria-label="字段列表"
+                    value={entity.fields.join("、")}
+                    onChange={(event) =>
+                      setEntity(index, {
+                        fields: event.target.value
+                          .split(/[、,，\s]+/)
+                          .map((field) => field.trim())
+                          .filter(Boolean),
+                      })
+                    }
+                    style={{
+                      width: "100%",
+                      border: "1px solid var(--line)",
+                      background: "rgba(8,9,13,0.55)",
+                      borderRadius: 7,
+                      padding: "6px 8px",
+                      fontSize: 11.5,
+                    }}
+                  />
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="field">
+            <span className="field-label">交互方式</span>
+            <div className="chip">纯前端交互应用，不需要数据表</div>
+          </div>
+        )}
+        <div className="field-row">
+          <div className="field">
+            <label className="field-label">页面 / 视图</label>
+            <input
+              value={(plan.views || []).join("、")}
+              onChange={(event) =>
+                set({
+                  views: event.target.value
+                    .split(/[、,，\s]+/)
+                    .map((view) => view.trim())
+                    .filter(Boolean),
+                })
+              }
+            />
+          </div>
+          <div className="field">
+            <label className="field-label">设计基调</label>
+            <textarea rows={2} value={plan.design} onChange={(event) => set({ design: event.target.value })} />
+          </div>
+        </div>
+      </div>
+      <div className="plan-actions">
+        <button className="solid-btn" onClick={onConfirm} disabled={disabled}>
+          确认方案，开始生成
+        </button>
+        <button className="ghost-btn" onClick={onRegenerate} disabled={disabled} type="button">
+          重新描述
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function DiffCard({
+  hunks,
+  mode,
+  note,
+  onApply,
+  onDiscard,
+  disabled,
+}: {
+  hunks: DiffHunk[];
+  mode: string;
+  note: string;
+  onApply: () => void;
+  onDiscard: () => void;
+  disabled: boolean;
+}) {
+  const added = hunks.reduce((sum, hunk) => sum + hunk.lines.filter((line) => line.type === "+").length, 0);
+  const removed = hunks.reduce((sum, hunk) => sum + hunk.lines.filter((line) => line.type === "-").length, 0);
+  const shown = hunks.slice(0, 16);
+  return (
+    <div className="diff-card">
+      <div className="plan-head">
+        <span className="plan-icon">±</span>
+        <span className="plan-head-title">这次改了什么</span>
+        <span className="plan-hint">
+          {mode === "patch" ? `补丁块 · ${hunks.length} 处` : `整体重写 · ${hunks.length} 处差异`}
+        </span>
+      </div>
+      {note ? <div className="diff-note">{note}</div> : null}
+      <div className="diff-body">
+        {shown.map((hunk, index) => (
+          <div className="diff-hunk" key={`${hunk.oldStart}-${index}`}>
+            <div className="diff-hunk-head">
+              @@ -{hunk.oldStart} +{hunk.newStart} @@
+            </div>
+            {hunk.lines.map((line, lineIndex) => (
+              <div
+                className={`diff-line ${line.type === "+" ? "add" : line.type === "-" ? "del" : ""}`}
+                key={`${index}-${lineIndex}`}
+              >
+                <span className="diff-sign">{line.type === "+" ? "+" : line.type === "-" ? "-" : " "}</span>
+                <span className="diff-text">{line.text || " "}</span>
+              </div>
+            ))}
+          </div>
+        ))}
+        {hunks.length > shown.length ? (
+          <div className="diff-more">还有 {hunks.length - shown.length} 处改动没有展开</div>
+        ) : null}
+      </div>
+      <div className="plan-actions">
+        <button className="solid-btn" onClick={onApply} disabled={disabled} type="button">
+          应用修改，生成新版本（+{added} / -{removed}）
+        </button>
+        <button className="ghost-btn" onClick={onDiscard} disabled={disabled} type="button">
+          放弃这次修改
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export default function AtomsPage() {  const [projects, setProjects] = useState<Project[]>([]);
+  const [workspace, setWorkspace] = useState<Workspace | null>(null);
+  const [activeProjectId, setActiveProjectId] = useState("");
+  const [selectedVersionId, setSelectedVersionId] = useState("");
+  const [tab, setTab] = useState<"preview" | "code">("preview");
+  const [requirement, setRequirement] = useState("");
+  const [phase, setPhase] = useState<Phase>("idle");
+  const [plan, setPlan] = useState<Plan | null>(null);
+  const [planDraft, setPlanDraft] = useState<Plan | null>(null);
+  const [runId, setRunId] = useState("");
+  const [steps, setSteps] = useState<Step[]>([]);
+  const [error, setError] = useState("");
+  const [livePreview, setLivePreview] = useState("");
+  const [fullscreen, setFullscreen] = useState(false);
+  const [publishUrl, setPublishUrl] = useState("");
+  const [toast, setToast] = useState("");
+  const [diff, setDiff] = useState<DiffHunk[] | null>(null);
+  const [patchMode, setPatchMode] = useState("");
+  const [patchNote, setPatchNote] = useState("");
+  const [applyRunId, setApplyRunId] = useState("");
+  const [intentInfo, setIntentInfo] = useState<IntentInfo | null>(null);
+  const [guide, setGuide] = useState<{ hint: string; examples: string[] } | null>(null);
+  const [toolInfo, setToolInfo] = useState<ToolInfo | null>(null);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const conversationRef = useRef<HTMLDivElement | null>(null);
+
+  const busy = phase === "planning" || phase === "generating" || phase === "applying";
+
+  // 新消息、状态变化、引导卡出现时，把对话区滚到最新，但只滚这个容器本身。
+  useEffect(() => {
+    const element = conversationRef.current;
+    if (!element) return;
+    element.scrollTop = element.scrollHeight;
+  }, [workspace?.messages?.length, phase, guide, diff]);
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    window.setTimeout(() => setToast(""), 2600);
+  }, []);
+
+  const loadWorkspace = useCallback(async (id: string, keepSelected = false) => {
+    const result = await api<{ ok: boolean; workspace: Workspace }>(`/api/projects/${id}`);
+    const next = {
+      ...result.workspace,
+      project: { ...result.workspace.project, versionCount: result.workspace.versions.length },
+    };
+    setWorkspace(next);
+    setActiveProjectId(next.project.id);
+    setPreviewLive("");
+    setProjects((previous) => {
+      if (previous.some((item) => item.id === next.project.id)) {
+        return previous.map((item) => (item.id === next.project.id ? next.project : item));
+      }
+      return [next.project, ...previous];
+    });
+    setSelectedVersionId((previous) => {
+      if (keepSelected && next.versions.some((version) => version.id === previous)) return previous;
+      return next.project.currentVersionId || next.versions[0]?.id || "";
+    });
+    try {
+      const pending = await api<{ ok: boolean; run: any }>(`/api/projects/${id}/pending`);
+      const run = pending.run;
+      if (run && run.status === "awaiting_apply") {
+        setDiff(Array.isArray(run.hunks) ? run.hunks : []);
+        setPatchMode(run.mode || "");
+        setPatchNote(run.note || "");
+        setRunId(run.runId);
+        setApplyRunId(run.runId);
+        if (run.previewHtml) setLivePreview(run.previewHtml);
+        setPhase("review");
+      } else if (run && run.status === "awaiting_confirm" && run.plan) {
+        setPlan(run.plan);
+        setRunId(run.runId);
+        setPhase("confirm");
+      } else if (run && run.status === "generating") {
+        if (run.plan) setPlan(run.plan);
+        setRunId(run.runId);
+        setPhase("idle");
+        setError("上一次生成还在后台继续，等几秒刷新看看，应该会直接出现新版本。");
+      }
+    } catch {
+      // 恢复待确认状态失败不影响正常浏览
+    }
+  }, []);
+
+  const setPreviewLive = useCallback((value: string) => {
+    setLivePreview(value);
+  }, []);
+
+  const refreshProjects = useCallback(async () => {
+    const result = await api<{ ok: boolean; projects: Project[] }>("/api/projects");
+    setProjects(result.projects || []);
+  }, []);
+
+  useEffect(() => {
+    getSessionId();
+    let alive = true;
+    api<{ ok: boolean; projects: Project[] }>("/api/projects")
+      .then((result) => {
+        if (!alive) return;
+        setProjects(result.projects || []);
+        if (result.projects?.[0]) {
+          loadWorkspace(result.projects[0].id).catch((reason: Error) => setError(reason.message));
+        }
+      })
+      .catch((reason: Error) => setError(reason.message));
+    return () => {
+      alive = false;
+    };
+  }, [loadWorkspace]);
+
+  useEffect(() => {
+    if (plan) setPlanDraft(clonePlan(plan));
+    else setPlanDraft(null);
+  }, [plan]);
+
+  useEffect(() => {
+    const handler = async (event: MessageEvent) => {
+      const frame = iframeRef.current;
+      if (!frame || event.source !== frame.contentWindow) return;
+      const message = event.data;
+      if (!message || message.source !== "atom-app" || !workspace?.project.id) return;
+      const target = frame.contentWindow;
+      try {
+        if (message.op === "tools") {
+          const list = await api<{ ok: boolean; tools: any[] }>("/api/tools");
+          target?.postMessage(
+            { source: "atoms-host", id: message.id, ok: true, data: list.tools || [] },
+            "*",
+          );
+          return;
+        }
+        if (message.op === "tool") {
+          const toolPayload = message.payload || {};
+          if (!toolPayload.name) throw new Error("缺少工具名");
+          const result = await api<{ ok: boolean; data: any }>(
+            `/api/projects/${workspace.project.id}/tools`,
+            { method: "POST", body: JSON.stringify({ name: toolPayload.name, args: toolPayload.args || {} }) },
+          );
+          target?.postMessage(
+            { source: "atoms-host", id: message.id, ok: true, data: result.data },
+            "*",
+          );
+          return;
+        }
+        const payload = { ...(message.payload || {}), op: message.op };
+        const result = await api<{ ok: boolean; data: any }>(
+          `/api/projects/${workspace.project.id}/records`,
+          { method: "POST", body: JSON.stringify(payload) },
+        );
+        target?.postMessage(
+          { source: "atoms-host", id: message.id, ok: true, data: result.data },
+          "*",
+        );
+      } catch (reason: any) {
+        target?.postMessage(
+          { source: "atoms-host", id: message.id, ok: false, error: reason?.message || "数据操作失败" },
+          "*",
+        );
+      }
+    };
+    window.addEventListener("message", handler);
+    return () => window.removeEventListener("message", handler);
+  }, [workspace?.project.id]);
+
+  const selectedVersion = useMemo(() => {
+    if (!workspace) return null;
+    return (
+      workspace.versions.find((version) => version.id === selectedVersionId) ||
+      workspace.versions[0] ||
+      null
+    );
+  }, [workspace, selectedVersionId]);
+
+  const currentVersion = useMemo(() => {
+    if (!workspace) return null;
+    return workspace.versions.find((version) => version.id === workspace.project.currentVersionId) || null;
+  }, [workspace]);
+
+  const displayHtml = useMemo(() => {
+    if (!selectedVersion || !workspace) return "";
+    if (livePreview) return livePreview;
+    return injectPreview(selectedVersion.html, workspace.project.id);
+  }, [livePreview, selectedVersion, workspace]);
+
+  const publishedUrl = useMemo(() => {
+    if (publishUrl) return publishUrl;
+    if (!workspace?.project.publishedSlug || typeof window === "undefined") return "";
+    return `${window.location.origin}/p/${workspace.project.publishedSlug}`;
+  }, [publishUrl, workspace?.project.publishedSlug]);
+
+  const title =
+    workspace?.project.title ||
+    (plan?.title ?? "") ||
+    (phase === "planning" ? "正在拆解需求…" : "新应用");
+
+  const handleStreamEvent = useCallback((event: string, data: any, projectId: string) => {
+    if (event === "intent") {
+      const info = data as IntentInfo;
+      setIntentInfo(info);
+      const label = INTENT_LABEL[info.kind] || info.label || "意图";
+      setSteps((previous) => [
+        ...previous.map((step) => ({ ...step, done: true })),
+        { label: `识别意图：${label}${info.skillName ? ` · 技能 ${info.skillName}` : ""}`, done: false },
+      ]);
+      return;
+    }
+    if (event === "tool") {
+      setToolInfo({ name: data.name, ok: data.ok, ms: data.ms, data: data.data });
+      setSteps((previous) => [
+        ...previous.map((step) => ({ ...step, done: true })),
+        { label: `调用工具 ${data.name}${data.ok === false ? "（失败）" : ""}`, done: data.ok !== false },
+      ]);
+      return;
+    }
+    if (event === "answer") {
+      setToolInfo((previous) =>
+        previous ? { ...previous, text: data.text } : { name: "", ok: true, text: data.text },
+      );
+      return;
+    }
+    if (event === "step") {
+      setSteps((previous) => [
+        ...previous.map((step) => ({ ...step, done: true })),
+        { label: data.label || STAGE_LABEL[data.stage] || "处理中", stage: data.stage },
+      ]);
+      return;
+    }
+    if (event === "plan") {
+      if (data.plan) setPlan(data.plan);
+      if (data.runId) setRunId(data.runId);
+      return;
+    }
+    if (event === "awaiting_confirm") {
+      if (data.plan) setPlan(data.plan);
+      if (data.runId) setRunId(data.runId);
+      setPhase("confirm");
+      return;
+    }
+    if (event === "diff" || event === "awaiting_apply") {
+      if (data.runId) {
+        setRunId(data.runId);
+        setApplyRunId(data.runId);
+      }
+      setPatchMode(data.mode || "patch");
+      setPatchNote(data.note || "");
+      setDiff(Array.isArray(data.hunks) ? data.hunks : []);
+      if (data.previewHtml) setPreviewLive(data.previewHtml);
+      setSteps((previous) => previous.map((step) => ({ ...step, done: true })));
+      setPhase("review");
+      return;
+    }
+    if (event === "artifact") {
+      setPhase("done");
+      setPlan(null);
+      setDiff(null);
+      setPatchMode("");
+      setPatchNote("");
+      setApplyRunId("");
+      const preview = data.previewHtml || (data.html ? injectPreview(data.html, projectId) : "");
+      if (preview) setPreviewLive(preview);
+      setSteps((previous) => previous.map((step) => ({ ...step, done: true })));
+      return;
+    }
+    if (event === "error") {
+      setError(data.message || "生成失败");
+      setPhase("error");
+      return;
+    }
+    if (event === "done" && data.intent === "tool_call") {
+      setSteps((previous) => previous.map((step) => ({ ...step, done: true })));
+      setPhase("done");
+      return;
+    }
+    if (event === "done" && data.awaiting) {
+      setPhase(data.stage === "diff" ? "review" : "confirm");
+    }
+  }, [setPreviewLive]);
+
+  const startGeneration = useCallback(
+    async (override?: string) => {
+      const text = (override ?? requirement).trim();
+      if (!text || busy) return;
+      setError("");
+      setPlan(null);
+      setPlanDraft(null);
+      setRunId("");
+      setSteps([]);
+      setPreviewLive("");
+      setPublishUrl("");
+      setDiff(null);
+      setPatchMode("");
+      setPatchNote("");
+      setApplyRunId("");
+      setGuide(null);
+      setPhase("planning");
+      let projectId = activeProjectId || workspace?.project.id || "";
+      const isRevise = Boolean(projectId && workspace?.project.currentVersionId);
+      try {
+        const preview = await api<{ ok: boolean; intent: IntentInfo }>("/api/intent", {
+          method: "POST",
+          body: JSON.stringify({ text, projectId }),
+        });
+        const guess = preview.intent;
+        setIntentInfo(guess || null);
+        // 没识别到新建/修改：不生成、不建项目，只引导用户把需求再说一遍。
+        if (guess?.action === "clarify") {
+          setGuide({
+            hint: guess.hint || "我没看出你是想新建一个应用，还是改现在的应用。说说具体要做什么就行。",
+            examples: guess.examples || [],
+          });
+          setSteps([]);
+          setPhase("idle");
+          window.setTimeout(() => composerRef.current?.focus(), 0);
+          return;
+        }
+        if (guess?.action === "tool") {
+          const toolName = guess.tools?.[0];
+          if (toolName) {
+            const result = await api<{ ok: boolean; data: any; tool: string; ms: number }>(
+              projectId ? `/api/projects/${projectId}/tools` : "/api/tools/run",
+              {
+                method: "POST",
+                body: JSON.stringify({ name: toolName, args: guess.slots || {} }),
+              },
+            );
+            const name = result.tool || toolName;
+            setToolInfo({ name, ok: true, data: result.data, ms: result.ms, text: describeTool(name, result.data) });
+            setSteps([{ label: `识别意图：直接调工具 · ${name}`, done: true }]);
+            setPhase("done");
+            setRequirement("");
+            return;
+          }
+        }
+        if (!projectId) {
+          const created = await api<{ ok: boolean; project: Project }>("/api/projects", {
+            method: "POST",
+            body: JSON.stringify({ title: text.slice(0, 28) }),
+          });
+          projectId = created.project.id;
+          await loadWorkspace(projectId);
+          await refreshProjects();
+        }
+        const endpoint = isRevise ? "revise" : "generate";
+        const response = await fetch(`/api/projects/${projectId}/${endpoint}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Atoms-Session": getSessionId() },
+          body: JSON.stringify({ requirement: text }),
+        });
+        await streamSSE(response, (event, data) => handleStreamEvent(event, data, projectId));
+        await loadWorkspace(projectId, true);
+      } catch (reason: any) {
+        setError(reason?.message || "生成失败");
+        setPhase("error");
+        if (projectId) loadWorkspace(projectId, true).catch(() => undefined);
+      }
+    },
+    [activeProjectId, workspace?.project.id, workspace?.project.currentVersionId, requirement, busy, loadWorkspace, refreshProjects, handleStreamEvent, setPreviewLive],
+  );
+
+  const confirmPlan = useCallback(async () => {
+    if (!workspace || !plan || !runId || busy) return;
+    setError("");
+    setPhase("generating");
+    setSteps((previous) => [
+      ...previous.map((step) => ({ ...step, done: true })),
+      { label: "正在写代码", stage: "generate" },
+    ]);
+    try {
+      await postSSE(
+        `/api/projects/${workspace.project.id}/resume`,
+        { runId, plan },
+        (event, data) => handleStreamEvent(event, data, workspace.project.id),
+      );
+      await loadWorkspace(workspace.project.id, true);
+    } catch (reason: any) {
+      setError(reason?.message || "生成失败");
+      setPhase("error");
+    }
+  }, [workspace, plan, runId, busy, loadWorkspace, handleStreamEvent]);
+
+  const applyPatch = useCallback(async () => {
+    if (!workspace || !applyRunId || busy) return;
+    setError("");
+    setPhase("applying");
+    setSteps([{ label: "正在把改动写进新版本", stage: "persist" }]);
+    try {
+      await postSSE(
+        `/api/projects/${workspace.project.id}/resume`,
+        { runId: applyRunId },
+        (event, data) => handleStreamEvent(event, data, workspace.project.id),
+      );
+      await loadWorkspace(workspace.project.id);
+      showToast("已应用修改，生成新版本");
+    } catch (reason: any) {
+      setError(reason?.message || "应用失败");
+      setPhase("error");
+    }
+  }, [workspace, applyRunId, busy, loadWorkspace, handleStreamEvent, showToast]);
+
+  const discardPatch = useCallback(async () => {
+    if (!workspace || !applyRunId) return;
+    try {
+      await api(`/api/projects/${workspace.project.id}/discard`, {
+        method: "POST",
+        body: JSON.stringify({ runId: applyRunId }),
+      });
+      setDiff(null);
+      setPatchMode("");
+      setPatchNote("");
+      setApplyRunId("");
+      setRunId("");
+      setPreviewLive("");
+      setSteps([]);
+      setPhase("idle");
+      await loadWorkspace(workspace.project.id, true);
+      showToast("已放弃修改");
+    } catch (reason: any) {
+      setError(reason?.message || "放弃失败");
+    }
+  }, [workspace, applyRunId, loadWorkspace, showToast, setPreviewLive]);
+
+  const regenerate = useCallback(() => {
+    setPlan(null);
+    setPlanDraft(null);
+    setRunId("");
+    setError("");
+    setPhase("idle");
+    setSteps([]);
+  }, []);
+
+  const restoreVersion = useCallback(
+    async (versionId: string) => {
+      if (!workspace) return;
+      try {
+        const result = await api<{ ok: boolean; version: Version }>(
+          `/api/projects/${workspace.project.id}/restore`,
+          { method: "POST", body: JSON.stringify({ versionId }) },
+        );
+        await loadWorkspace(workspace.project.id);
+        setPreviewLive("");
+        showToast(`已恢复到 v${result.version?.seq || ""}`);
+      } catch (reason: any) {
+        setError(reason?.message || "恢复失败");
+        setPhase("error");
+      }
+    },
+    [workspace, loadWorkspace, showToast, setPreviewLive],
+  );
+
+  const publishVersion = useCallback(async () => {
+    if (!workspace || !selectedVersion) return;
+    try {
+      const result = await api<{ ok: boolean; url: string; slug: string; versionId: string }>(
+        `/api/projects/${workspace.project.id}/publish`,
+        {
+          method: "POST",
+          body: JSON.stringify({ versionId: selectedVersion.id }),
+        },
+      );
+      setPublishUrl(result.url);
+      await loadWorkspace(workspace.project.id, true);
+      showToast("发布成功");
+    } catch (reason: any) {
+      setError(reason?.message || "发布失败");
+      setPhase("error");
+    }
+  }, [workspace, selectedVersion, loadWorkspace, showToast]);
+
+  const newProject = useCallback(() => {
+    setWorkspace(null);
+    setActiveProjectId("");
+    setSelectedVersionId("");
+    setRequirement("");
+    setPhase("idle");
+    setPlan(null);
+    setPlanDraft(null);
+    setRunId("");
+    setSteps([]);
+    setError("");
+    setPreviewLive("");
+    setPublishUrl("");
+    setTab("preview");
+    setDiff(null);
+    setPatchMode("");
+    setPatchNote("");
+    setApplyRunId("");
+    setIntentInfo(null);
+    setGuide(null);
+    setToolInfo(null);
+  }, [setPreviewLive]);
+
+  const copyUrl = useCallback(async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      showToast("链接已复制");
+    } catch {
+      showToast("复制失败，请手动复制");
+    }
+  }, [showToast]);
+
+  const handleComposerKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      event.preventDefault();
+      startGeneration();
+    }
+  };
+
+  const previewFrame = (
+    <div className="preview-frame">
+      {selectedVersion ? (
+        <iframe
+          key={`${selectedVersion.id}-${livePreview ? "live" : "stored"}`}
+          ref={iframeRef}
+          title="应用预览"
+          sandbox="allow-scripts allow-forms allow-modals"
+          srcDoc={displayHtml}
+        />
+      ) : (
+        <div className="preview-placeholder">
+          <div>
+            <div className="placeholder-mark">A</div>
+            <div className="placeholder-title">应用会在这里运行</div>
+            <div className="placeholder-copy">
+              先描述你的想法。确认方案后，Atoms 会生成一个可交互的页面，并在这里直接预览。
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  const messages = workspace?.messages || [];
+  const showIntro = !workspace || (workspace.versions.length === 0 && messages.length === 0 && phase === "idle");
+  const pendingPlan = phase === "confirm" && planDraft ? planDraft : null;
+
+  return (
+    <div className="shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-mark">A</div>
+          <div>
+            <div className="brand-name">Atoms</div>
+            <div className="brand-sub">Idea → App</div>
+          </div>
+        </div>
+        <button className="sidebar-action" onClick={newProject} type="button">
+          <span>+</span> 新对话
+        </button>
+        <div className="sidebar-label">
+          <span>项目</span>
+          <span>{projects.length}</span>
+        </div>
+        <div className="project-list">
+          {projects.length === 0 ? (
+            <div className="project-empty">还没有项目。描述一个想法，Atoms 会把它变成应用。</div>
+          ) : (
+            projects.map((project) => (
+              <button
+                key={project.id}
+                type="button"
+                className={`project-item ${activeProjectId === project.id ? "active" : ""}`}
+                onClick={() => {
+                  loadWorkspace(project.id).catch((reason: Error) => setError(reason.message));
+                  setPreviewLive("");
+                }}
+              >
+                <div className="project-title">{project.title || "未命名应用"}</div>
+                <div className="project-meta">
+                  <span>{project.versionCount} 个版本</span>
+                  <span>{formatDate(project.updatedAt)}</span>
+                </div>
+              </button>
+            ))
+          )}
+        </div>
+        <div className="sidebar-footer">
+          <div>
+            <span className="footer-dot" />
+            Eino · Postgres · 匿名会话
+          </div>
+          <div>方案先行，确认后写代码</div>
+        </div>
+      </aside>
+
+      <main className="main">
+        <header className="topbar">
+          <div className="topbar-title">
+            <h1>{title}</h1>
+            {workspace ? <span className="badge">v{workspace.versions.length}</span> : <span className="badge">新应用</span>}
+            {phase === "confirm" ? <span className="badge live">等待确认</span> : null}
+            {phase === "review" ? <span className="badge live">待应用改动</span> : null}
+            {phase === "generating" || phase === "applying" ? <span className="badge live">处理中</span> : null}
+          </div>
+          <div className="topbar-actions">
+            {workspace?.versions.length ? (
+              <select
+                aria-label="选择版本"
+                className="soft-btn"
+                value={selectedVersionId}
+                onChange={(event) => {
+                  setSelectedVersionId(event.target.value);
+                  setTab("preview");
+                  setPreviewLive("");
+                }}
+              >
+                {workspace.versions.map((version) => (
+                  <option key={version.id} value={version.id}>
+                    {versionLabel(version)}
+                  </option>
+                ))}
+              </select>
+            ) : null}
+            {selectedVersion && currentVersion && selectedVersion.id !== currentVersion.id ? (
+              <button className="ghost-btn" type="button" onClick={() => restoreVersion(selectedVersion.id)}>
+                恢复此版本
+              </button>
+            ) : null}
+            {selectedVersion ? (
+              <button className="solid-btn" type="button" onClick={publishVersion} disabled={busy}>
+                发布
+              </button>
+            ) : null}
+          </div>
+        </header>
+
+        <div className="stage">
+          <section className="conversation">
+            <div className="conversation-scroll" ref={conversationRef}>
+              {showIntro ? (
+                <div className="workspace-intro">
+                  <div className="eyebrow">Describe it. Confirm it. Ship it.</div>
+                  <h2 className="intro-title">把一句话，变成一个真正能用的应用。</h2>
+                  <p className="intro-copy">
+                    Atoms 会先把需求拆成方案，和你会对一遍数据表、页面和交互，再调用模型写代码。
+                    生成物会经过校验，最后发布成一个可以直接打开的链接。
+                  </p>
+                  <div className="template-grid">
+                    {TEMPLATES.map((template) => (
+                      <button
+                        key={template.title}
+                        className="template-card"
+                        type="button"
+                        onClick={() => {
+                          setRequirement(template.requirement);
+                          startGeneration(template.requirement);
+                        }}
+                      >
+                        <div className="template-title">
+                          <span style={{ color: "var(--accent)" }}>◇</span>
+                          {template.title}
+                        </div>
+                        <div className="template-desc">{template.desc}</div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
+              {messages.map((message) => {
+                if (message.role === "user") {
+                  return (
+                    <div className="message user" key={message.id}>
+                      <div className="message-bubble">{messageText(message)}</div>
+                    </div>
+                  );
+                }
+                if (message.type === "plan" && message.payload?.plan) {
+                  return (
+                    <div className="message assistant" key={message.id}>
+                      <div className="message-avatar">A</div>
+                      <PlanSummary plan={message.payload.plan} />
+                    </div>
+                  );
+                }
+                if (message.type === "artifact") {
+                  return (
+                    <div className="message assistant" key={message.id}>
+                      <div className="message-avatar">A</div>
+                      <div className="message-bubble">
+                        已生成 {message.payload?.seq ? `v${message.payload.seq}` : "新版本"}，
+                        {message.payload?.chars ? ` ${message.payload.chars} 字符，` : ""}
+                        右侧可以直接试用。
+                      </div>
+                    </div>
+                  );
+                }
+                if (message.type === "error") {
+                  return (
+                    <div className="message assistant" key={message.id}>
+                      <div className="message-avatar">!</div>
+                      <div className="message-bubble message-error">{messageText(message) || "生成失败"}</div>
+                    </div>
+                  );
+                }
+                return messageText(message) ? (
+                  <div className="message assistant" key={message.id}>
+                    <div className="message-avatar">A</div>
+                    <div className="message-bubble">{messageText(message)}</div>
+                  </div>
+                ) : null;
+              })}
+
+              {intentInfo ? (
+                <div className="intent-chip">
+                  <span className="intent-kind">{INTENT_LABEL[intentInfo.kind] || intentInfo.label || "意图"}</span>
+                  {intentInfo.skillName ? <span className="chip">{intentInfo.skillName}</span> : null}
+                  {intentInfo.tools && intentInfo.tools.length > 0 ? (
+                    <span className="chip">工具：{intentInfo.tools.join("、")}</span>
+                  ) : null}
+                  <span className="intent-reason">{intentInfo.reason}</span>
+                </div>
+              ) : null}
+
+              {guide ? (
+                <div className="guide-card">
+                  <div className="guide-title">这句话我没判断出要做什么，先没有开工</div>
+                  <div className="guide-hint">{guide.hint}</div>
+                  {guide.examples.length > 0 ? (
+                    <div className="guide-examples">
+                      {guide.examples.map((example) => (
+                        <button
+                          className="guide-example"
+                          key={example}
+                          type="button"
+                          onClick={() => {
+                            setRequirement(example);
+                            composerRef.current?.focus();
+                          }}
+                        >
+                          {example}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                  <div className="guide-foot">点一句示例会填进输入框，你可以改完再发。</div>
+                </div>
+              ) : null}
+
+              {toolInfo ? (
+                <div className="message assistant">
+                  <div className="message-avatar">A</div>
+                  <div className="tool-bubble">
+                    <div className="tool-head">
+                      {toolInfo.name ? `调用工具 · ${toolInfo.name}` : "工具结果"}
+                      {toolInfo.ms ? ` · ${toolInfo.ms}ms` : ""}
+                    </div>
+                    {toolInfo.text ? <div className="tool-text">{toolInfo.text}</div> : null}
+                    {toolInfo.data ? <pre className="tool-json">{JSON.stringify(toolInfo.data, null, 2)}</pre> : null}
+                  </div>
+                </div>
+              ) : null}
+
+              {steps.length > 0 && busy ? (
+                <div className="timeline">
+                  {steps.map((step, index) => (
+                    <div className={`timeline-item ${step.done ? "done" : ""}`} key={`${step.label}-${index}`}>
+                      <span className="timeline-dot" />
+                      {step.label}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+
+              {pendingPlan ? (
+                <PlanEditor
+                  plan={pendingPlan}
+                  onChange={(next) => {
+                    setPlan(next);
+                    setPlanDraft(next);
+                  }}
+                  onConfirm={confirmPlan}
+                  onRegenerate={regenerate}
+                  disabled={busy}
+                />
+              ) : null}
+
+              {phase === "review" && diff ? (
+                <DiffCard
+                  hunks={diff}
+                  mode={patchMode}
+                  note={patchNote}
+                  onApply={applyPatch}
+                  onDiscard={discardPatch}
+                  disabled={busy}
+                />
+              ) : null}
+
+              {error ? (
+                <div className="error-box">
+                  <div className="error-title">这一步没有完成</div>
+                  <div>{error}</div>
+                  <div className="error-actions">
+                    <button
+                      className="soft-btn"
+                      type="button"
+                      onClick={() => {
+                        setError("");
+                        if (diff && applyRunId) applyPatch();
+                        else if (plan && runId) confirmPlan();
+                        else startGeneration();
+                      }}
+                      disabled={busy}
+                    >
+                      重试
+                    </button>
+                    <button className="ghost-btn" type="button" onClick={regenerate} disabled={busy}>
+                      重新描述
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
+              {workspace && workspace.versions.length === 0 && !busy && phase !== "confirm" && phase !== "review" ? (
+                <div className="workspace-intro" style={{ marginTop: 18 }}>
+                  <div className="eyebrow">Next</div>
+                  <h2 className="intro-title" style={{ fontSize: 22 }}>
+                    这个项目还没有版本。
+                  </h2>
+                  <p className="intro-copy">在下方继续描述，Atoms 会先生成方案，确认后再写代码。</p>
+                </div>
+              ) : null}
+            </div>
+
+            <div className="composer-wrap">
+              <div className="composer">
+                <textarea
+                  ref={composerRef}
+                  value={requirement}
+                  onChange={(event) => setRequirement(event.target.value)}
+                  onKeyDown={handleComposerKeyDown}
+                  placeholder={
+                    workspace?.project.currentVersionId
+                      ? "说要改什么，Atoms 只改这几行，先给你看 diff，确认后再生成新版本…"
+                      : "例如：做一个客户跟进台账，字段有客户名称、阶段、负责人、预计金额、下次跟进时间…"
+                  }
+                  disabled={busy}
+                />
+                <div className="composer-footer">
+                  <span className="composer-note">
+                    {busy
+                      ? phase === "planning"
+                        ? "正在拆解需求…"
+                        : phase === "applying"
+                          ? "正在落版本…"
+                          : "正在改代码…"
+                      : workspace?.project.currentVersionId
+                        ? "只出改动片段，先看 diff 再落版本 · ⌘/Ctrl + Enter"
+                        : "先出方案，确认后再写代码 · 没看明白会让你再补一句 · ⌘/Ctrl + Enter"}
+                  </span>
+                  <button className="send-btn" type="button" onClick={() => startGeneration()} disabled={busy || !requirement.trim()}>
+                    {busy ? "处理中" : "发送"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section className="preview-panel">
+            <div className="preview-head">
+              <span className="preview-title">运行预览</span>
+              {selectedVersion ? <span className="badge live">v{selectedVersion.seq}</span> : <span className="badge">待生成</span>}
+              <div className="preview-tabs">
+                <button
+                  className={`preview-tab ${tab === "preview" ? "active" : ""}`}
+                  type="button"
+                  onClick={() => setTab("preview")}
+                >
+                  应用
+                </button>
+                <button
+                  className={`preview-tab ${tab === "code" ? "active" : ""}`}
+                  type="button"
+                  onClick={() => setTab("code")}
+                  disabled={!selectedVersion}
+                >
+                  代码
+                </button>
+              </div>
+              {selectedVersion && tab === "preview" ? (
+                <button className="mini-btn" type="button" onClick={() => setFullscreen(true)}>
+                  放大
+                </button>
+              ) : null}
+            </div>
+
+            {!fullscreen ? (
+              tab === "code" && selectedVersion ? (
+                <div className="preview-frame">
+                  <pre className="code-view">{selectedVersion.html}</pre>
+                </div>
+              ) : (
+                previewFrame
+              )
+            ) : null}
+
+            <div className="preview-foot">
+              {selectedVersion ? (
+                <>
+                  <span className="chip">v{selectedVersion.seq}</span>
+                  <span className="chip">{selectedVersion.chars} 字符</span>
+                  <span className="chip">{selectedVersion.model || "model"}</span>
+                  {currentVersion?.id === selectedVersion.id ? <span className="chip good">当前版本</span> : null}
+                </>
+              ) : (
+                <span>生成后这里会显示版本、字符数和模型信息。</span>
+              )}
+            </div>
+
+            {selectedVersion && currentVersion && selectedVersion.id !== currentVersion.id ? (
+              <div className="version-notice">
+                <span>正在查看历史版本 v{selectedVersion.seq}，当前版本是 v{currentVersion.seq}。</span>
+                <button className="mini-btn" type="button" onClick={() => restoreVersion(selectedVersion.id)}>
+                  恢复
+                </button>
+              </div>
+            ) : null}
+
+            {publishedUrl ? (
+              <div className="publish-bar">
+                <span className="publish-url">{publishedUrl}</span>
+                <button className="mini-btn" type="button" onClick={() => copyUrl(publishedUrl)}>
+                  复制
+                </button>
+                <a href={publishedUrl} target="_blank" rel="noreferrer">
+                  打开 ↗
+                </a>
+              </div>
+            ) : null}
+          </section>
+        </div>
+      </main>
+
+      {fullscreen ? (
+        <div className="preview-fullscreen">
+          <div className="fullscreen-head">
+            <span className="preview-title">运行预览 · v{selectedVersion?.seq || ""}</span>
+            <button className="ghost-btn" type="button" onClick={() => setFullscreen(false)}>
+              关闭
+            </button>
+          </div>
+          {previewFrame}
+        </div>
+      ) : null}
+
+      {toast ? <div className="toast">{toast}</div> : null}
+    </div>
+  );
+}
