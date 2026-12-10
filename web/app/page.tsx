@@ -3,12 +3,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { api, getSessionId, postSSE, streamSSE } from "@/lib/api";
 import { injectPreview } from "@/lib/preview";
-import type { Entity, Message, Plan, Project, Version, Workspace } from "@/lib/types";
+import type { Entity, Message, Plan, Project, RunStep, Version, Workspace } from "@/lib/types";
 
 type Phase = "idle" | "planning" | "confirm" | "generating" | "review" | "applying" | "done" | "error";
-type Step = { label: string; stage?: string; done?: boolean; chars?: number };
+type Step = { label: string; stage?: string; done?: boolean; lines?: number };
 // pending 接口里的历史步骤：at 为 RFC3339 字符串；done 由后端标注，缺省按「最后一条进行中」推断。
-type PendingStep = { stage?: string; label?: string; at?: string; done?: boolean; chars?: number };
+type PendingStep = RunStep;
 type DiffLine = { type: string; text: string };
 type DiffHunk = { oldStart: number; newStart: number; lines: DiffLine[] };
 type IntentInfo = {
@@ -33,6 +33,14 @@ const INTENT_LABEL: Record<string, string> = {
   ask: "提问",
   clarify: "需要补充",
 };
+
+// 优先取 lines；老步骤只回 chars 时按 chars/40 向下取整折算；都没有则为 0（不显示数字）。
+function linesOf(entry: { lines?: number; chars?: number } | undefined): number {
+  if (!entry) return 0;
+  if (typeof entry.lines === "number" && entry.lines > 0) return Math.floor(entry.lines);
+  if (typeof entry.chars === "number" && entry.chars > 0) return Math.floor(entry.chars / 40);
+  return 0;
+}
 
 function describeTool(name: string, data: any): string {
   if (!data) return "工具已执行";
@@ -374,10 +382,10 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
   const [intentInfo, setIntentInfo] = useState<IntentInfo | null>(null);
   const [guide, setGuide] = useState<{ hint: string; examples: string[] } | null>(null);
   const [toolInfo, setToolInfo] = useState<ToolInfo | null>(null);
-  // 生成期进度：已用时（秒，秒级跳动）、已收到字符数；timerRef 是计时 interval，
+  // 生成期进度：已用时（秒，秒级跳动）、已生成代码行数；timerRef 是计时 interval，
   // lastEventAtRef 记录本会话最后一次收到 SSE 事件的时刻，用于 90s 无事件慢提示。
   const [elapsedSec, setElapsedSec] = useState(0);
-  const [charsReceived, setCharsReceived] = useState(0);
+  const [linesReceived, setLinesReceived] = useState(0);
   const timerRef = useRef<number | null>(null);
   const lastEventAtRef = useRef<number | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -456,7 +464,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
     setToolInfo(null);
     stopTimer();
     setElapsedSec(0);
-    setCharsReceived(0);
+    setLinesReceived(0);
     lastEventAtRef.current = null;
     runningSinceRef.current = null;
   }, [stopTimer]);
@@ -500,7 +508,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
               typeof entry.done === "boolean"
                 ? entry.done
                 : terminal || index < entries.length - 1,
-            chars: typeof entry.chars === "number" ? entry.chars : undefined,
+            lines: linesOf(entry) || undefined,
           })),
         );
       };
@@ -575,7 +583,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
             restoreIntent(run.intent);
             restoreSteps(entries, false);
             const lastStep = entries[entries.length - 1];
-            setCharsReceived(lastStep && typeof lastStep.chars === "number" ? lastStep.chars : 0);
+            setLinesReceived(linesOf(lastStep));
             lastEventAtRef.current = base;
             startTimer(base);
             setPhase(run.status === "applying" ? "applying" : "generating");
@@ -736,16 +744,18 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
       return;
     }
     if (event === "step") {
-      if (typeof data.chars === "number") {
-        // 带 chars 的进度事件原地更新当前阶段行，数字在同一行跳动，避免几百条事件刷出几百行。
-        setCharsReceived(data.chars);
+      const hasProgress = typeof data.lines === "number" || typeof data.chars === "number";
+      if (hasProgress) {
+        // 带行数的进度事件原地更新当前阶段行，数字在同一行跳动，避免几百条事件刷出几百行。
+        const lines = linesOf(data);
+        setLinesReceived(lines);
         setSteps((previous) => {
           if (previous.length === 0) {
             return [
               {
                 label: data.label || STAGE_LABEL[data.stage] || "处理中",
                 stage: data.stage,
-                chars: data.chars,
+                lines: lines || undefined,
               },
             ];
           }
@@ -755,12 +765,12 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
             ...next[last],
             label: data.label || next[last].label,
             stage: data.stage,
-            chars: data.chars,
+            lines: lines || undefined,
           };
           return next;
         });
       } else {
-        setCharsReceived(0);
+        setLinesReceived(0);
         setSteps((previous) => [
           ...previous.map((step) => ({ ...step, done: true })),
           { label: data.label || STAGE_LABEL[data.stage] || "处理中", stage: data.stage },
@@ -845,7 +855,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
       runningSinceRef.current = null;
       stopTimer();
       setElapsedSec(0);
-      setCharsReceived(0);
+      setLinesReceived(0);
       lastEventAtRef.current = null;
       startTimer(Date.now());
       setPhase("planning");
@@ -921,7 +931,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
     setError("");
     stopTimer();
     setElapsedSec(0);
-    setCharsReceived(0);
+    setLinesReceived(0);
     lastEventAtRef.current = Date.now();
     startTimer(Date.now());
     setPhase("generating");
@@ -947,7 +957,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
     setError("");
     stopTimer();
     setElapsedSec(0);
-    setCharsReceived(0);
+    setLinesReceived(0);
     lastEventAtRef.current = Date.now();
     startTimer(Date.now());
     setPhase("applying");
@@ -973,7 +983,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
       setError("");
       stopTimer();
       setElapsedSec(0);
-      setCharsReceived(0);
+      setLinesReceived(0);
       lastEventAtRef.current = Date.now();
       startTimer(Date.now());
       setPhase("generating");
@@ -1009,7 +1019,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
       setSteps([]);
       stopTimer();
       setElapsedSec(0);
-      setCharsReceived(0);
+      setLinesReceived(0);
       lastEventAtRef.current = null;
       setPhase("idle");
       await loadWorkspace(workspace.project.id, true);
@@ -1028,7 +1038,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
     setSteps([]);
     stopTimer();
     setElapsedSec(0);
-    setCharsReceived(0);
+    setLinesReceived(0);
     lastEventAtRef.current = null;
   }, [stopTimer]);
 
@@ -1079,7 +1089,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
     runningSinceRef.current = null;
     stopTimer();
     setElapsedSec(0);
-    setCharsReceived(0);
+    setLinesReceived(0);
     lastEventAtRef.current = null;
     setPhase("idle");
     setPlan(null);
@@ -1507,7 +1517,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
                   <div className="run-stage">{activeStep?.label || "正在连接模型…"}</div>
                   <div className="run-meta">
                     <span>已用时 {elapsedSec} 秒</span>
-                    {charsReceived > 0 ? <span>已收到 {charsReceived} 字</span> : null}
+                    {linesReceived > 0 ? <span>已生成 {linesReceived} 行</span> : null}
                     {slowHint ? (
                       <span className="run-slow">模型响应较慢，已自动重试，可继续等待或稍后重试</span>
                     ) : null}
