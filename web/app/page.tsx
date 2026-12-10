@@ -138,10 +138,23 @@ function PlanEditor({
     onChange({ ...plan, entities });
   };
   const addEntity = () => {
-    onChange({ ...plan, entities: [...plan.entities, { name: "新实体", fields: ["名称"] }] });
+    onChange({ ...plan, entities: [...(plan.entities || []), { name: "新实体", fields: ["名称"] }] });
   };
   const removeEntity = (index: number) => {
-    onChange({ ...plan, entities: plan.entities.filter((_, i) => i !== index) });
+    onChange({ ...plan, entities: (plan.entities || []).filter((_, i) => i !== index) });
+  };
+  const kindValue = plan.kind === "data" ? "data" : "interactive";
+  // 切换落库方式：切到带数据表时，没有实体就给一个默认主数据，允许改集合名和字段。
+  const switchKind = (kind: string) => {
+    if (kind === "data") {
+      const entities =
+        plan.entities && plan.entities.length > 0
+          ? plan.entities
+          : [{ name: "items", fields: ["名称", "备注"] }];
+      onChange({ ...plan, kind, entities });
+    } else {
+      onChange({ ...plan, kind });
+    }
   };
 
   return (
@@ -160,7 +173,19 @@ function PlanEditor({
           <label className="field-label">一句话说明</label>
           <textarea value={plan.summary} onChange={(event) => set({ summary: event.target.value })} />
         </div>
-        {plan.kind === "data" ? (
+        <div className="field">
+          <label className="field-label">落库方式</label>
+          <select value={kindValue} onChange={(event) => switchKind(event.target.value)}>
+            <option value="interactive">纯前端交互（不落库）</option>
+            <option value="data">带数据表（落库）</option>
+          </select>
+          <div style={{ fontSize: 10.5, color: "var(--dim)", lineHeight: 1.6 }}>
+            {kindValue === "data"
+              ? "数据存在服务端 Postgres：刷新页面、重启服务、打开发布页都读同一份。"
+              : "纯前端交互，状态只在当前页面内存里，刷新后不保留。"}
+          </div>
+        </div>
+        {kindValue === "data" ? (
           <div className="field">
             <div className="entity-head">
               <span className="field-label">数据表与字段</span>
@@ -169,7 +194,7 @@ function PlanEditor({
               </button>
             </div>
             <div style={{ display: "grid", gap: 7 }}>
-              {plan.entities.map((entity, index) => (
+              {(plan.entities || []).map((entity, index) => (
                 <div className="entity-block" key={`${entity.name}-${index}`}>
                   <div className="entity-head">
                     <input
@@ -213,12 +238,7 @@ function PlanEditor({
               ))}
             </div>
           </div>
-        ) : (
-          <div className="field">
-            <span className="field-label">交互方式</span>
-            <div className="chip">纯前端交互应用，不需要数据表</div>
-          </div>
-        )}
+        ) : null}
         <div className="field-row">
           <div className="field">
             <label className="field-label">页面 / 视图</label>
@@ -319,6 +339,8 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
   const [selectedVersionId, setSelectedVersionId] = useState("");
   const [tab, setTab] = useState<"preview" | "code">("preview");
   const [requirement, setRequirement] = useState("");
+  // 本地乐观消息：发送瞬间先追加用户气泡，服务端 loadWorkspace 带回同一条消息后按内容去重合并。
+  const [optimisticMessages, setOptimisticMessages] = useState<Message[]>([]);
   const [phase, setPhase] = useState<Phase>("idle");
   const [plan, setPlan] = useState<Plan | null>(null);
   const [planDraft, setPlanDraft] = useState<Plan | null>(null);
@@ -339,6 +361,8 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const conversationRef = useRef<HTMLDivElement | null>(null);
+  // 记录本会话首次观测到 generating/applying 的时刻；pending 接口未回时间戳，用它做 5 分钟中断判定。
+  const runningSinceRef = useRef<number | null>(null);
 
   const busy = phase === "planning" || phase === "generating" || phase === "applying";
 
@@ -347,11 +371,27 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
     const element = conversationRef.current;
     if (!element) return;
     element.scrollTop = element.scrollHeight;
-  }, [workspace?.messages?.length, phase, guide, diff]);
+  }, [workspace?.messages?.length, optimisticMessages.length, phase, guide, diff]);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
     window.setTimeout(() => setToast(""), 2600);
+  }, []);
+
+  // 追加一条本地乐观用户消息；id 用本地前缀，避免和服务端消息冲突。
+  const addOptimisticMessage = useCallback((text: string) => {
+    const id = `local-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    setOptimisticMessages((previous) => [
+      ...previous,
+      {
+        id,
+        projectId: "",
+        role: "user",
+        type: "text",
+        payload: { text },
+        createdAt: new Date().toISOString(),
+      },
+    ]);
   }, []);
 
   const loadWorkspace = useCallback(async (id: string, keepSelected = false) => {
@@ -376,23 +416,68 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
     try {
       const pending = await api<{ ok: boolean; run: any }>(`/api/projects/${id}/pending`);
       const run = pending.run;
-      if (run && run.status === "awaiting_apply") {
-        setDiff(Array.isArray(run.hunks) ? run.hunks : []);
-        setPatchMode(run.mode || "");
-        setPatchNote(run.note || "");
-        setRunId(run.runId);
-        setApplyRunId(run.runId);
-        if (run.previewHtml) setLivePreview(run.previewHtml);
-        setPhase("review");
-      } else if (run && run.status === "awaiting_confirm" && run.plan) {
-        setPlan(run.plan);
-        setRunId(run.runId);
-        setPhase("confirm");
-      } else if (run && run.status === "generating") {
-        if (run.plan) setPlan(run.plan);
-        setRunId(run.runId);
+      const clearPendingState = () => {
+        setPlan(null);
+        setDiff(null);
+        setPatchMode("");
+        setPatchNote("");
+        setApplyRunId("");
+        setRunId("");
+      };
+      if (!run || run.status === "done" || run.status === "discarded") {
+        clearPendingState();
+        runningSinceRef.current = null;
         setPhase("idle");
-        setError("上一次生成还在后台继续，等几秒刷新看看，应该会直接出现新版本。");
+        return;
+      }
+      switch (run.status) {
+        case "awaiting_apply":
+          // 补丁待确认：恢复 diff 卡片 + 应用/放弃按钮。
+          setDiff(Array.isArray(run.hunks) ? run.hunks : []);
+          setPatchMode(run.mode || "");
+          setPatchNote(run.note || "");
+          setRunId(run.runId);
+          setApplyRunId(run.runId);
+          if (run.previewHtml) setLivePreview(run.previewHtml);
+          setPlan(null);
+          setPhase("review");
+          break;
+        case "awaiting_confirm":
+          // 方案待确认：恢复方案卡片 + 继续按钮。
+          if (run.plan) setPlan(run.plan);
+          setRunId(run.runId);
+          setDiff(null);
+          setPhase("confirm");
+          break;
+        case "error":
+          // 失败/中断：错误气泡 + 重试入口。
+          clearPendingState();
+          runningSinceRef.current = null;
+          setPhase("error");
+          setError(run.error || "上一次生成失败或中断了，可以重试。");
+          break;
+        case "generating":
+        case "applying": {
+          // 接口未回时间戳：用本会话首次观测到该 running 状态的时刻计时；
+          // 超过 5 分钟视为中断，落回错误态，绝不让界面永久卡在「待生成」。
+          const now = Date.now();
+          if (runningSinceRef.current == null) runningSinceRef.current = now;
+          const elapsed = now - runningSinceRef.current;
+          if (elapsed > 5 * 60 * 1000) {
+            clearPendingState();
+            runningSinceRef.current = null;
+            setPhase("error");
+            setError("上一次生成超时中断了，可以重试。");
+          } else {
+            if (run.plan) setPlan(run.plan);
+            setRunId(run.runId);
+            setPhase("idle");
+            setError("上一次生成还在后台继续，等几秒刷新看看，应该会直接出现新版本。");
+          }
+          break;
+        }
+        default:
+          break;
       }
     } catch {
       // 恢复待确认状态失败不影响正常浏览
@@ -597,6 +682,10 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
     async (override?: string) => {
       const text = (override ?? requirement).trim();
       if (!text || busy) return;
+      // 发送瞬间：清空输入框，同时把用户消息作为乐观项立刻渲染到会话区；
+      // 原文保留在 text 里继续用于后续请求，不会丢。
+      setRequirement("");
+      addOptimisticMessage(text);
       setError("");
       setPlan(null);
       setPlanDraft(null);
@@ -609,6 +698,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
       setPatchNote("");
       setApplyRunId("");
       setGuide(null);
+      runningSinceRef.current = null;
       setPhase("planning");
       let projectId = activeProjectId || workspace?.project.id || "";
       const isRevise = Boolean(projectId && workspace?.project.currentVersionId);
@@ -644,7 +734,6 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
             setToolInfo({ name, ok: true, data: result.data, ms: result.ms, text: describeTool(name, result.data) });
             setSteps([{ label: `识别意图：直接调工具 · ${name}`, done: true }]);
             setPhase("done");
-            setRequirement("");
             return;
           }
         }
@@ -671,7 +760,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
         if (projectId) loadWorkspace(projectId, true).catch(() => undefined);
       }
     },
-    [activeProjectId, workspace?.project.id, workspace?.project.currentVersionId, requirement, busy, loadWorkspace, refreshProjects, handleStreamEvent, setPreviewLive],
+    [activeProjectId, workspace?.project.id, workspace?.project.currentVersionId, requirement, busy, loadWorkspace, refreshProjects, handleStreamEvent, setPreviewLive, addOptimisticMessage],
   );
 
   const confirmPlan = useCallback(async () => {
@@ -788,6 +877,8 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
     setActiveProjectId("");
     setSelectedVersionId("");
     setRequirement("");
+    setOptimisticMessages([]);
+    runningSinceRef.current = null;
     setPhase("idle");
     setPlan(null);
     setPlanDraft(null);
@@ -808,7 +899,18 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
 
   const copyUrl = useCallback(async (url: string) => {
     try {
-      await navigator.clipboard.writeText(url);
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(url);
+      } else {
+        const area = document.createElement("textarea");
+        area.value = url;
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.appendChild(area);
+        area.select();
+        document.execCommand("copy");
+        document.body.removeChild(area);
+      }
       showToast("链接已复制");
     } catch {
       showToast("复制失败，请手动复制");
@@ -846,7 +948,17 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
     </div>
   );
 
-  const messages = workspace?.messages || [];
+  // 合并服务端消息与本地乐观项：服务端已带回同一条用户消息时，按内容去掉乐观项，避免重复气泡。
+  const messages = useMemo(() => {
+    const server = workspace?.messages || [];
+    const serverUserTexts = new Set(
+      server.filter((m) => m.role === "user").map((m) => messageText(m).trim()),
+    );
+    const pending = optimisticMessages.filter(
+      (m) => !serverUserTexts.has(messageText(m).trim()),
+    );
+    return [...server, ...pending];
+  }, [workspace?.messages, optimisticMessages]);
   const showIntro = !workspace || (workspace.versions.length === 0 && messages.length === 0 && phase === "idle");
   const pendingPlan = phase === "confirm" && planDraft ? planDraft : null;
 

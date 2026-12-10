@@ -13,15 +13,40 @@ func TestClassify(t *testing.T) {
 	}{
 		{"帮我做一个客户跟进台账，字段有客户名称、阶段、负责人", false, KindNewApp, ActionGenerate, "", "ledger"},
 		{"把待办清单的优先级改成红黄绿三档", true, KindModify, ActionRevise, "", "todo"},
-		{"现在几点了", false, KindClarify, ActionClarify, "now", "toolbox"},
-		{"算一下 (12+8)*3/2", false, KindClarify, ActionClarify, "calc", "toolbox"},
-		{"生成一个随机数", false, KindClarify, ActionClarify, "", ""},
+		{"现在几点了", false, KindTool, ActionClarify, "now", "toolbox"},
+		{"算一下 (12+8)*3/2", false, KindTool, ActionClarify, "calc", "toolbox"},
+		{"生成一个随机数", false, KindTool, ActionClarify, "rand_int", "toolbox"},
 		{"这个应用怎么用？", false, KindAsk, ActionClarify, "", ""},
 		{"记账本，字段有金额、分类、备注、日期", false, KindNewApp, ActionGenerate, "", "expense"},
 		{"我要一个番茄钟倒计时", false, KindNewApp, ActionGenerate, "", "clock"},
 		{"嗯", false, KindClarify, ActionClarify, "", ""},
 		{"今天好累", false, KindClarify, ActionClarify, "", ""},
 		{"加一个搜索框", false, KindClarify, ActionClarify, "", ""},
+		// 已有版本：评价性/方向性反馈应判为修改
+		{"不够好看", true, KindModify, ActionRevise, "", ""},
+		{"鱼的种类可以选，页面上会出现这条鱼实际的样子", true, KindModify, ActionRevise, "", ""},
+		{"希望页面按日期倒序排列，最新的一条在最上面", true, KindModify, ActionRevise, "", ""},
+		{"太丑了，颜色也单调", true, KindModify, ActionRevise, "", ""},
+		{"太丑了，重做", true, KindModify, ActionRevise, "", ""},
+		{"页面上会出现这条鱼实际的样子", true, KindModify, ActionRevise, "", ""},
+		{"帮我把颜色换成蓝色", true, KindModify, ActionRevise, "", ""},
+		// 剥掉提问词后仍有明确动作词，应仍是修改请求
+		{"能不能加一个筛选", true, KindModify, ActionRevise, "", ""},
+		// 已有版本：闸门不能回归——问句、新建意图、工具意图、模糊输入
+		{"这个怎么用", true, KindAsk, ActionClarify, "", ""},
+		{"做个计算器", true, KindNewApp, ActionGenerate, "", ""},
+		{"现在几点了", true, KindTool, ActionClarify, "now", "toolbox"},
+		{"嗯", true, KindClarify, ActionClarify, "", ""},
+		// 回归：问句「支持吗」不能被修改动词里的「支持」误判成 revise
+		{"支持吗", true, KindAsk, ActionClarify, "", ""},
+		{"支持吗", false, KindAsk, ActionClarify, "", ""},
+		// 没有版本：纯评价仍是引导，不能误判成修改
+		{"不够好看", false, KindClarify, ActionClarify, "", ""},
+		{"鱼的种类可以选，页面上会出现这条鱼实际的样子", false, KindClarify, ActionClarify, "", ""},
+		{"做个计算器", false, KindNewApp, ActionGenerate, "", ""},
+		{"今天天气不错", false, KindClarify, ActionClarify, "", ""},
+		{"可以吗", false, KindClarify, ActionClarify, "", ""},
+		{"太好了", false, KindClarify, ActionClarify, "", ""},
 	}
 	for _, c := range cases {
 		got := Classify(c.text, c.hasVersion)

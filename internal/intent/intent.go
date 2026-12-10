@@ -53,6 +53,18 @@ var appNouns = []string{"应用", "页面", "界面", "系统", "台账", "清�
 
 var askWords = []string{"怎么用", "是什么", "为什么", "能不能", "可不可以", "支持吗", "有哪些", "帮助", "介绍"}
 
+// 评价性/方向性反馈：已有版本里，用户没有用"改/加/删"这类动词，
+// 但在评价现有结果（不够好看、太丑、不好用）或描述期望效果（种类可以选、页面上会出现…的样子）。
+// 只在 hasVersion=true 时启用，避免把新项目里的闲聊/评价误判成修改。
+//
+// evalRE 匹配对现有结果的不满评价：不够 + 形容词，以及常见贬义评价词。
+var evalRE = regexp.MustCompile(`不够[一-龥]{1,2}|不好[看用意]?|太丑|好丑|难看|好难看|太乱|太单调|太简陋|太复杂|太简单|不满意|不美观|不太行|不好看`)
+
+// expectMarkers 表达"希望/想要/可以/会出现…"等期望口吻；effectMarkers 说明句子在描述应用上的具体效果。
+// 两类同时命中才判为修改方向，避免"可以吗"这类客套/问句误判。
+var expectMarkers = []string{"希望", "想要", "我想", "期待", "最好", "可以", "能够", "会出现", "会显示", "显示出", "看起来", "看上去", "样子"}
+var effectMarkers = []string{"种类", "页面", "界面", "选", "挑", "出现", "显示", "样子", "图片", "颜色", "字体", "列表", "按钮", "筛选", "搜索", "排序", "分类", "字段", "标签", "弹窗", "导航", "菜单", "样式", "布局"}
+
 var calcRE = regexp.MustCompile(`^[0-9+\-*/%().×÷\s]*$`)
 
 func Classify(text string, hasVersion bool) Result {
@@ -81,14 +93,19 @@ func Classify(text string, hasVersion bool) Result {
 			res.Action = ActionTool
 			return res
 		}
-		// 严格模式下这类消息不直接执行工具，但要保留工具信息供界面提示。
-		res.Kind = KindClarify
+		// 严格模式下这类消息不直接执行工具，但保留工具识别结果（kind=tool_call）供界面提示，
+		// 只把动作降为 clarify，避免被当成新建/修改应用。
+		res.Action = ActionClarify
 		res.Label = "看起来是工具调用"
 		return clarify(res, hasVersion, "这句像是在让我算数或查时间，不是要做应用。")
 	}
 
 	// 2) 新建 vs 修改：有历史版本 + 修改动词、且不是明确新建，判为修改。
-	if hasVersion && containsAny(lower, modifyVerbs) && !containsAny(lower, buildVerbs) {
+	// 匹配修改动词前先剥掉提问词（stripAskWords），避免「支持吗」这类问句被
+	// modifyVerbs 里的「支持」提前吃掉；剥完若仍有明确动作词（如「能不能加一个筛选」
+	// 剥掉「能不能」后还剩「加」），仍按动作句处理。
+	stripped := stripAskWords(lower)
+	if hasVersion && containsAny(stripped, modifyVerbs) && !containsAny(lower, buildVerbs) {
 		res.Kind = KindModify
 		res.Action = ActionRevise
 		res.Label = "增量修改"
@@ -98,6 +115,22 @@ func Classify(text string, hasVersion bool) Result {
 			res.Skill, res.SkillName = pack.ID, pack.Name
 		}
 		return res
+	}
+
+	// 2.5) 已有版本里的评价性/方向性反馈：没出现修改动词，但在评价现有结果或描述期望效果。
+	// 闸门：必须有版本；不含新建动词；不是问句；与修改动词分支同样的保守口径。
+	if hasVersion && !containsAny(lower, buildVerbs) && !isQuestion(raw) {
+		if reason, ok := feedbackRevise(raw); ok {
+			res.Kind = KindModify
+			res.Action = ActionRevise
+			res.Label = "增量修改"
+			res.Reason = reason
+			res.Confidence = 0.75
+			if pack := skillpack.Match(raw); pack != nil {
+				res.Skill, res.SkillName = pack.ID, pack.Name
+			}
+			return res
+		}
 	}
 
 	if containsAny(lower, buildVerbs) {
@@ -123,7 +156,7 @@ func Classify(text string, hasVersion bool) Result {
 		return res
 	}
 
-	if strings.ContainsAny(raw, "？?") || containsAny(lower, askWords) {
+	if isQuestion(raw) {
 		res.Kind = KindAsk
 		res.Label = "提问"
 		res.Reason = "问句且没有可执行动作"
@@ -162,6 +195,36 @@ func containsAny(text string, words []string) bool {
 		}
 	}
 	return false
+}
+
+// isQuestion 判断这句话是不是提问（带问号或命中提问词），提问一律不走修改分支。
+func isQuestion(raw string) bool {
+	return strings.ContainsAny(raw, "？?") || containsAny(strings.ToLower(raw), askWords)
+}
+
+// stripAskWords 剥掉句子里的提问词/客套问法，再去匹配动作动词。
+// 「支持吗」剥掉「支持吗」后剩余为空，不会被修改动词里的「支持」命中；
+// 「能不能加一个筛选」剥掉「能不能」后仍保留「加」，仍按修改请求处理。
+func stripAskWords(text string) string {
+	out := text
+	for _, w := range askWords {
+		out = strings.ReplaceAll(out, w, "")
+	}
+	return strings.TrimSpace(out)
+}
+
+// feedbackRevise 判断已有版本下的"评价性/方向性反馈"是否构成修改方向，
+// 返回可解释的命中原因。两类命中其一：
+//  1. 对现有结果的不满评价：不够好看、太丑、不好用…
+//  2. 描述期望效果的需求句：希望/可以/会出现…，且说清了具体效果（种类、页面、样子…）。
+func feedbackRevise(raw string) (string, bool) {
+	if match := evalRE.FindStringSubmatch(raw); match != nil {
+		return "已有版本，命中对现有结果的评价/不满：" + match[0], true
+	}
+	if len([]rune(raw)) >= 10 && containsAny(raw, expectMarkers) && containsAny(raw, effectMarkers) {
+		return "已有版本，命中描述期望效果的修改方向", true
+	}
+	return "", false
 }
 
 func detectTool(text string) (string, map[string]string, bool) {

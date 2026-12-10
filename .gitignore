@@ -7,3 +7,5 @@ web/.next
 *.key
 *.pem
 *.bak-*
+.db.env
+.vibe-create.json

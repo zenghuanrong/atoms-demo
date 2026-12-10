@@ -1,10 +1,34 @@
 const SESSION_KEY = "atoms.session";
 
+// crypto.randomUUID 只在安全上下文（https / localhost）可用，
+// 用普通 http + IP 访问时会直接抛异常导致整页白屏，这里自己兜底。
+function randomId(): string {
+  const c = typeof globalThis !== "undefined" ? globalThis.crypto : undefined;
+  if (c && typeof c.randomUUID === "function") return c.randomUUID();
+  if (c && typeof c.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    c.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  return `s${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export function getSessionId(): string {
   if (typeof window === "undefined") return "";
+  // 迁移用：带着 ?session=xxx 打开一次，就把这条匿名会话记到当前域名的 localStorage，
+  // 之后直接访问根路径也能看到原来的项目。
+  const fromUrl = new URLSearchParams(window.location.search).get("session");
+  if (fromUrl && fromUrl.trim()) {
+    const trimmed = fromUrl.trim();
+    window.localStorage.setItem(SESSION_KEY, trimmed);
+    return trimmed;
+  }
   let value = window.localStorage.getItem(SESSION_KEY);
   if (!value) {
-    value = crypto.randomUUID();
+    value = randomId();
     window.localStorage.setItem(SESSION_KEY, value);
   }
   return value;
