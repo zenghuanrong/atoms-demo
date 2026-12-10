@@ -1509,11 +1509,16 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
                       <div className="message-avatar">A</div>
                       <div className="message-bubble">
                         已生成 {message.payload?.seq ? `v${message.payload.seq}` : "新版本"}，
-                        {message.payload?.lines
-                          ? ` ${message.payload.lines} 行代码，`
-                          : message.payload?.chars
-                            ? ` ${Math.max(1, Math.floor(message.payload.chars / 40))} 行代码，`
-                            : ""}
+                        {(() => {
+                          // 老消息 payload 里只有 chars，用同 seq 的版本补真实行数，最后才按字符折算。
+                          const seq = message.payload?.seq;
+                          const matched = seq ? workspace?.versions.find((v) => v.seq === seq) : null;
+                          const lines =
+                            message.payload?.lines ||
+                            matched?.lines ||
+                            (message.payload?.chars ? Math.max(1, Math.floor(message.payload.chars / 40)) : 0);
+                          return lines ? ` ${lines} 行代码，` : "";
+                        })()}
                         右侧可以直接试用。
                       </div>
                     </div>
