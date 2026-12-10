@@ -345,9 +345,27 @@ func parseGatewaySSE(body io.Reader) (string, int, error) {
 }
 
 func (c *Client) callArk(ctx context.Context, requirement string, plan model.Plan, previousHTML string, onProgress func(int, int)) (string, error) {
-	user := "需求：" + requirement + "\n\n已确认方案：\n" + planText(plan) + "\n" + sizeGuidance(plan) + "\n请直接生成应用。"
+	selfCheck := ""
+	if plan.Extra != "" {
+		selfCheck = "交付前逐条自查上面「用户附加要求」：每一条都必须有可见、可用的实现（不是注释、不是 TODO），缺任何一条都算不合格。"
+	}
+	user := "需求：" + requirement + "\n\n已确认方案：\n" + planText(plan) + "\n" + sizeGuidance(plan)
+	if selfCheck != "" {
+		user += "\n" + selfCheck
+	}
+	user += "\n请直接生成应用。"
+	if selfCheck != "" {
+		user += "\n" + selfCheck
+	}
 	if previousHTML != "" {
-		user = "这是上一版应用的完整 HTML：\n\n" + previousHTML + "\n\n修改要求：" + requirement + "\n\n已确认方案：\n" + planText(plan) + "\n" + sizeGuidance(plan) + "\n请输出修改后的完整 HTML，未要求改动的部分保持原样。"
+		user = "这是上一版应用的完整 HTML：\n\n" + previousHTML + "\n\n修改要求：" + requirement + "\n\n已确认方案：\n" + planText(plan) + "\n" + sizeGuidance(plan)
+		if selfCheck != "" {
+			user += "\n" + selfCheck
+		}
+		user += "\n请输出修改后的完整 HTML，未要求改动的部分保持原样。"
+		if selfCheck != "" {
+			user += "\n" + selfCheck
+		}
 	}
 	body := map[string]any{
 		"model":       c.Model,
