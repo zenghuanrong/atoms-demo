@@ -140,6 +140,69 @@ button:disabled {
   text-transform: uppercase;
 }
 
+.sidebar-tabs {
+  padding: 4px 10px 8px;
+  display: flex;
+  gap: 6px;
+}
+
+.sidebar-tab {
+  flex: 1;
+  border: 1px solid var(--line-soft);
+  background: transparent;
+  color: var(--dim);
+  border-radius: 8px;
+  padding: 6px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.sidebar-tab.active {
+  color: var(--text);
+  border-color: rgba(139, 125, 255, 0.4);
+  background: var(--accent-soft);
+}
+
+.sidebar-tab-count {
+  color: var(--dim);
+  font-size: 10px;
+}
+
+.project-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.project-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.trash-btn {
+  flex: none;
+  opacity: 0.65;
+}
+
+.project-item:hover .trash-btn {
+  opacity: 1;
+}
+
+.trash-item {
+  display: block;
+}
+
+.trash-actions {
+  margin-top: 6px;
+  display: flex;
+  gap: 6px;
+}
+
+.mini-btn.danger {
+  color: #f2708a;
+  border-color: rgba(242, 112, 138, 0.35);
+}
+
 .project-list {
   padding: 0 10px;
   overflow: auto;
@@ -580,6 +643,34 @@ button:disabled {
 
 .plan-actions .ghost-btn {
   padding: 8px 10px;
+}
+
+.run-progress {
+  border: 1px solid var(--line-soft);
+  background: rgba(139, 125, 255, 0.05);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  display: grid;
+  gap: 6px;
+}
+
+.run-stage {
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--text);
+}
+
+.run-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 10.5px;
+  color: var(--dim);
+}
+
+.run-slow {
+  color: #f1d9a8;
 }
 
 .timeline {

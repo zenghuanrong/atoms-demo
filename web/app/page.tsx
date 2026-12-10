@@ -6,7 +6,9 @@ import { injectPreview } from "@/lib/preview";
 import type { Entity, Message, Plan, Project, Version, Workspace } from "@/lib/types";
 
 type Phase = "idle" | "planning" | "confirm" | "generating" | "review" | "applying" | "done" | "error";
-type Step = { label: string; stage?: string; done?: boolean };
+type Step = { label: string; stage?: string; done?: boolean; chars?: number };
+// pending 接口里的历史步骤：at 为 RFC3339 字符串；done 由后端标注，缺省按「最后一条进行中」推断。
+type PendingStep = { stage?: string; label?: string; at?: string; done?: boolean; chars?: number };
 type DiffLine = { type: string; text: string };
 type DiffHunk = { oldStart: number; newStart: number; lines: DiffLine[] };
 type IntentInfo = {
@@ -60,6 +62,12 @@ const TEMPLATES = [
     desc: "记一笔、看总额、按分类统计",
     requirement:
       "做一个周末开销记账应用，可以记录金额、分类、备注和日期；顶部显示总支出，支持按分类查看。",
+  },
+  {
+    title: "俄罗斯方块",
+    desc: "七种方块、消行计分、逐级加速、最高分排行",
+    requirement:
+      "做一个经典俄罗斯方块游戏：键盘方向键控制，手机触屏也能玩；七种方块都可以旋转；消行计分，分数越高下落速度越快；游戏结束后可以填昵称，进入最高分排行榜。",
   },
 ];
 
@@ -172,6 +180,14 @@ function PlanEditor({
         <div className="field">
           <label className="field-label">一句话说明</label>
           <textarea value={plan.summary} onChange={(event) => set({ summary: event.target.value })} />
+        </div>
+        <div className="field">
+          <label className="field-label">附加信息</label>
+          <textarea
+            value={plan.extra || ""}
+            placeholder="结构化字段装不下的要求写这里，模型会照着做"
+            onChange={(event) => set({ extra: event.target.value })}
+          />
         </div>
         <div className="field">
           <label className="field-label">落库方式</label>
@@ -358,6 +374,12 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
   const [intentInfo, setIntentInfo] = useState<IntentInfo | null>(null);
   const [guide, setGuide] = useState<{ hint: string; examples: string[] } | null>(null);
   const [toolInfo, setToolInfo] = useState<ToolInfo | null>(null);
+  // 生成期进度：已用时（秒，秒级跳动）、已收到字符数；timerRef 是计时 interval，
+  // lastEventAtRef 记录本会话最后一次收到 SSE 事件的时刻，用于 90s 无事件慢提示。
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [charsReceived, setCharsReceived] = useState(0);
+  const timerRef = useRef<number | null>(null);
+  const lastEventAtRef = useRef<number | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const conversationRef = useRef<HTMLDivElement | null>(null);
@@ -395,6 +417,50 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
     ]);
   }, []);
 
+  const stopTimer = useCallback(() => {
+    if (timerRef.current != null) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  // 从 since（时间戳）起算已用时，每秒跳动一次；刷新后由 pending 的 steps[0].at / run.updated_at 兜底续算。
+  const startTimer = useCallback(
+    (since: number) => {
+      stopTimer();
+      const base = Number.isFinite(since) ? since : Date.now();
+      const tick = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - base) / 1000)));
+      tick();
+      timerRef.current = window.setInterval(tick, 1000);
+    },
+    [stopTimer],
+  );
+
+  // 组件卸载时停掉计时 interval，避免泄漏；切项目/进入 done 由 resetRunState 停表。
+  useEffect(() => stopTimer, [stopTimer]);
+
+  // 清空所有跟单次 run 绑定的临时态：切项目/无 pending 残留时调用，避免上一个会话的
+  // 意图卡、步骤流、方案卡、diff 卡、错误气泡串到新会话里。
+  const resetRunState = useCallback(() => {
+    setPlan(null);
+    setPlanDraft(null);
+    setRunId("");
+    setSteps([]);
+    setError("");
+    setDiff(null);
+    setPatchMode("");
+    setPatchNote("");
+    setApplyRunId("");
+    setIntentInfo(null);
+    setGuide(null);
+    setToolInfo(null);
+    stopTimer();
+    setElapsedSec(0);
+    setCharsReceived(0);
+    lastEventAtRef.current = null;
+    runningSinceRef.current = null;
+  }, [stopTimer]);
+
   const loadWorkspace = useCallback(async (id: string, keepSelected = false) => {
     const result = await api<{ ok: boolean; workspace: Workspace }>(`/api/projects/${id}`);
     const next = {
@@ -421,23 +487,39 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
     try {
       const pending = await api<{ ok: boolean; run: any }>(`/api/projects/${id}/pending`);
       const run = pending.run;
-      const clearPendingState = () => {
-        setPlan(null);
-        setDiff(null);
-        setPatchMode("");
-        setPatchNote("");
-        setApplyRunId("");
-        setRunId("");
+      const restoreSteps = (entries: PendingStep[] | undefined, terminal: boolean) => {
+        if (!Array.isArray(entries) || entries.length === 0) {
+          setSteps([]);
+          return;
+        }
+        setSteps(
+          entries.map((entry, index) => ({
+            label: entry.label || STAGE_LABEL[entry.stage || ""] || "处理中",
+            stage: entry.stage,
+            done:
+              typeof entry.done === "boolean"
+                ? entry.done
+                : terminal || index < entries.length - 1,
+            chars: typeof entry.chars === "number" ? entry.chars : undefined,
+          })),
+        );
+      };
+      const restoreIntent = (intent: any) => {
+        // 读不出任何可展示字段时整块不渲染。
+        if (!intent || !(intent.kind || intent.label || intent.skillName || intent.reason)) {
+          setIntentInfo(null);
+          return;
+        }
+        setIntentInfo({ ...intent });
       };
       if (!run || run.status === "done" || run.status === "discarded") {
-        clearPendingState();
-        runningSinceRef.current = null;
+        resetRunState();
         setPhase("idle");
         return;
       }
       switch (run.status) {
         case "awaiting_apply":
-          // 补丁待确认：恢复 diff 卡片 + 应用/放弃按钮。
+          // 补丁待确认：恢复 diff 卡片 + 应用/放弃按钮，同时还原历史意图与步骤流。
           setDiff(Array.isArray(run.hunks) ? run.hunks : []);
           setPatchMode(run.mode || "");
           setPatchNote(run.note || "");
@@ -445,57 +527,84 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
           setApplyRunId(run.runId);
           if (run.previewHtml) setLivePreview(run.previewHtml);
           setPlan(null);
+          restoreIntent(run.intent);
+          restoreSteps(run.steps, true);
+          stopTimer();
+          setElapsedSec(0);
+          lastEventAtRef.current = null;
           setPhase("review");
           break;
         case "awaiting_confirm":
-          // 方案待确认：恢复方案卡片 + 继续按钮。
+          // 方案待确认：恢复方案卡片 + 继续按钮，同时还原历史意图与步骤流。
           if (run.plan) setPlan(run.plan);
           setRunId(run.runId);
           setDiff(null);
+          restoreIntent(run.intent);
+          restoreSteps(run.steps, true);
+          stopTimer();
+          setElapsedSec(0);
+          lastEventAtRef.current = null;
           setPhase("confirm");
           break;
         case "error":
-          // 失败/中断：错误气泡 + 重试入口。
-          clearPendingState();
-          runningSinceRef.current = null;
+        case "failed":
+          // 失败/中断：错误气泡 + 重试入口；步骤/意图按 pending 原样还原，读不出就留空。
+          resetRunState();
+          restoreIntent(run.intent);
+          restoreSteps(run.steps, true);
           setPhase("error");
           setError(run.error || "上一次生成失败或中断了，可以重试。");
           break;
         case "generating":
         case "applying": {
-          // 接口未回时间戳：用本会话首次观测到该 running 状态的时刻计时；
-          // 超过 5 分钟视为中断，落回错误态，绝不让界面永久卡在「待生成」。
-          const now = Date.now();
-          if (runningSinceRef.current == null) runningSinceRef.current = now;
-          const elapsed = now - runningSinceRef.current;
+          // 计时起点优先用历史步骤第一条的 at，其次 run.updated_at，最后兜底当前时刻；
+          // 刷新/切项目回来都能接着算已用时，不会变成空白或永久「待生成」。
+          const entries = Array.isArray(run.steps) ? run.steps : [];
+          const firstAt = entries[0]?.at ? Date.parse(entries[0].at) : NaN;
+          const updatedAt = run.updated_at ? Date.parse(run.updated_at) : NaN;
+          const base = Number.isNaN(firstAt) ? (Number.isNaN(updatedAt) ? Date.now() : updatedAt) : firstAt;
+          const elapsed = Date.now() - base;
+          if (runningSinceRef.current == null) runningSinceRef.current = base;
           if (elapsed > 5 * 60 * 1000) {
-            clearPendingState();
-            runningSinceRef.current = null;
+            resetRunState();
             setPhase("error");
             setError("上一次生成超时中断了，可以重试。");
           } else {
             if (run.plan) setPlan(run.plan);
             setRunId(run.runId);
-            setPhase("idle");
-            setError("上一次生成还在后台继续，等几秒刷新看看，应该会直接出现新版本。");
+            restoreIntent(run.intent);
+            restoreSteps(entries, false);
+            const lastStep = entries[entries.length - 1];
+            setCharsReceived(lastStep && typeof lastStep.chars === "number" ? lastStep.chars : 0);
+            lastEventAtRef.current = base;
+            startTimer(base);
+            setPhase(run.status === "applying" ? "applying" : "generating");
+            setError("");
           }
           break;
         }
         default:
+          resetRunState();
+          setPhase("idle");
           break;
       }
     } catch {
       // 恢复待确认状态失败不影响正常浏览
     }
-  }, []);
+  }, [resetRunState, startTimer, stopTimer]);
 
   const setPreviewLive = useCallback((value: string) => {
     setLivePreview(value);
   }, []);
 
-  const refreshProjects = useCallback(async () => {
-    const result = await api<{ ok: boolean; projects: Project[] }>("/api/projects");
-    setProjects(result.projects || []);
+  const [trashOpen, setTrashOpen] = useState(false);
+  const [trashProjects, setTrashProjects] = useState<Project[]>([]);
+
+  const refreshProjects = useCallback(async (trash = false) => {
+    const query = trash ? "?trash=1" : "";
+    const result = await api<{ ok: boolean; projects: Project[] }>(`/api/projects${query}`);
+    if (trash) setTrashProjects(result.projects || []);
+    else setProjects(result.projects || []);
   }, []);
 
   useEffect(() => {
@@ -601,6 +710,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
     (phase === "planning" ? "正在拆解需求…" : "新应用");
 
   const handleStreamEvent = useCallback((event: string, data: any, projectId: string) => {
+    lastEventAtRef.current = Date.now();
     if (event === "intent") {
       const info = data as IntentInfo;
       setIntentInfo(info);
@@ -626,10 +736,36 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
       return;
     }
     if (event === "step") {
-      setSteps((previous) => [
-        ...previous.map((step) => ({ ...step, done: true })),
-        { label: data.label || STAGE_LABEL[data.stage] || "处理中", stage: data.stage },
-      ]);
+      if (typeof data.chars === "number") {
+        // 带 chars 的进度事件原地更新当前阶段行，数字在同一行跳动，避免几百条事件刷出几百行。
+        setCharsReceived(data.chars);
+        setSteps((previous) => {
+          if (previous.length === 0) {
+            return [
+              {
+                label: data.label || STAGE_LABEL[data.stage] || "处理中",
+                stage: data.stage,
+                chars: data.chars,
+              },
+            ];
+          }
+          const next = [...previous];
+          const last = next.length - 1;
+          next[last] = {
+            ...next[last],
+            label: data.label || next[last].label,
+            stage: data.stage,
+            chars: data.chars,
+          };
+          return next;
+        });
+      } else {
+        setCharsReceived(0);
+        setSteps((previous) => [
+          ...previous.map((step) => ({ ...step, done: true })),
+          { label: data.label || STAGE_LABEL[data.stage] || "处理中", stage: data.stage },
+        ]);
+      }
       return;
     }
     if (event === "plan") {
@@ -663,12 +799,15 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
       setPatchMode("");
       setPatchNote("");
       setApplyRunId("");
+      stopTimer();
+      setElapsedSec(0);
       const preview = data.previewHtml || (data.html ? injectPreview(data.html, projectId) : "");
       if (preview) setPreviewLive(preview);
       setSteps((previous) => previous.map((step) => ({ ...step, done: true })));
       return;
     }
     if (event === "error") {
+      stopTimer();
       setError(data.message || "生成失败");
       setPhase("error");
       return;
@@ -681,7 +820,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
     if (event === "done" && data.awaiting) {
       setPhase(data.stage === "diff" ? "review" : "confirm");
     }
-  }, [setPreviewLive]);
+  }, [setPreviewLive, stopTimer]);
 
   const startGeneration = useCallback(
     async (override?: string) => {
@@ -704,6 +843,11 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
       setApplyRunId("");
       setGuide(null);
       runningSinceRef.current = null;
+      stopTimer();
+      setElapsedSec(0);
+      setCharsReceived(0);
+      lastEventAtRef.current = null;
+      startTimer(Date.now());
       setPhase("planning");
       let projectId = activeProjectId || workspace?.project.id || "";
       const isRevise = Boolean(projectId && workspace?.project.currentVersionId);
@@ -721,6 +865,8 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
             examples: guess.examples || [],
           });
           setSteps([]);
+          stopTimer();
+          setElapsedSec(0);
           setPhase("idle");
           window.setTimeout(() => composerRef.current?.focus(), 0);
           return;
@@ -738,6 +884,8 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
             const name = result.tool || toolName;
             setToolInfo({ name, ok: true, data: result.data, ms: result.ms, text: describeTool(name, result.data) });
             setSteps([{ label: `识别意图：直接调工具 · ${name}`, done: true }]);
+            stopTimer();
+            setElapsedSec(0);
             setPhase("done");
             return;
           }
@@ -765,12 +913,17 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
         if (projectId) loadWorkspace(projectId, true).catch(() => undefined);
       }
     },
-    [activeProjectId, workspace?.project.id, workspace?.project.currentVersionId, requirement, busy, loadWorkspace, refreshProjects, handleStreamEvent, setPreviewLive, addOptimisticMessage],
+    [activeProjectId, workspace?.project.id, workspace?.project.currentVersionId, requirement, busy, loadWorkspace, refreshProjects, handleStreamEvent, setPreviewLive, addOptimisticMessage, stopTimer, startTimer],
   );
 
   const confirmPlan = useCallback(async () => {
     if (!workspace || !plan || !runId || busy) return;
     setError("");
+    stopTimer();
+    setElapsedSec(0);
+    setCharsReceived(0);
+    lastEventAtRef.current = Date.now();
+    startTimer(Date.now());
     setPhase("generating");
     setSteps((previous) => [
       ...previous.map((step) => ({ ...step, done: true })),
@@ -787,11 +940,16 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
       setError(reason?.message || "生成失败");
       setPhase("error");
     }
-  }, [workspace, plan, runId, busy, loadWorkspace, handleStreamEvent]);
+  }, [workspace, plan, runId, busy, loadWorkspace, handleStreamEvent, stopTimer, startTimer]);
 
   const applyPatch = useCallback(async () => {
     if (!workspace || !applyRunId || busy) return;
     setError("");
+    stopTimer();
+    setElapsedSec(0);
+    setCharsReceived(0);
+    lastEventAtRef.current = Date.now();
+    startTimer(Date.now());
     setPhase("applying");
     setSteps([{ label: "正在把改动写进新版本", stage: "persist" }]);
     try {
@@ -806,7 +964,34 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
       setError(reason?.message || "应用失败");
       setPhase("error");
     }
-  }, [workspace, applyRunId, busy, loadWorkspace, handleStreamEvent, showToast]);
+  }, [workspace, applyRunId, busy, loadWorkspace, handleStreamEvent, showToast, stopTimer, startTimer]);
+
+  // 错误态原地重试：同一个 run 走 resume，不再逼用户重新描述需求。
+  const resumeRun = useCallback(
+    async (targetRunId: string) => {
+      if (!workspace || busy || !targetRunId) return;
+      setError("");
+      stopTimer();
+      setElapsedSec(0);
+      setCharsReceived(0);
+      lastEventAtRef.current = Date.now();
+      startTimer(Date.now());
+      setPhase("generating");
+      try {
+        await postSSE(
+          `/api/projects/${workspace.project.id}/resume`,
+          { runId: targetRunId },
+          (event, data) => handleStreamEvent(event, data, workspace.project.id),
+        );
+        await loadWorkspace(workspace.project.id, true);
+      } catch (reason: any) {
+        setError(reason?.message || "生成失败");
+        setPhase("error");
+      }
+    },
+    [workspace, busy, loadWorkspace, handleStreamEvent, stopTimer, startTimer],
+  );
+
 
   const discardPatch = useCallback(async () => {
     if (!workspace || !applyRunId) return;
@@ -822,13 +1007,17 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
       setRunId("");
       setPreviewLive("");
       setSteps([]);
+      stopTimer();
+      setElapsedSec(0);
+      setCharsReceived(0);
+      lastEventAtRef.current = null;
       setPhase("idle");
       await loadWorkspace(workspace.project.id, true);
       showToast("已放弃修改");
     } catch (reason: any) {
       setError(reason?.message || "放弃失败");
     }
-  }, [workspace, applyRunId, loadWorkspace, showToast, setPreviewLive]);
+  }, [workspace, applyRunId, loadWorkspace, showToast, setPreviewLive, stopTimer]);
 
   const regenerate = useCallback(() => {
     setPlan(null);
@@ -837,14 +1026,18 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
     setError("");
     setPhase("idle");
     setSteps([]);
-  }, []);
+    stopTimer();
+    setElapsedSec(0);
+    setCharsReceived(0);
+    lastEventAtRef.current = null;
+  }, [stopTimer]);
 
   const restoreVersion = useCallback(
     async (versionId: string) => {
       if (!workspace) return;
       try {
         const result = await api<{ ok: boolean; version: Version }>(
-          `/api/projects/${workspace.project.id}/restore`,
+          `/api/projects/${workspace.project.id}/versions/restore`,
           { method: "POST", body: JSON.stringify({ versionId }) },
         );
         await loadWorkspace(workspace.project.id);
@@ -884,6 +1077,10 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
     setRequirement("");
     setOptimisticMessages([]);
     runningSinceRef.current = null;
+    stopTimer();
+    setElapsedSec(0);
+    setCharsReceived(0);
+    lastEventAtRef.current = null;
     setPhase("idle");
     setPlan(null);
     setPlanDraft(null);
@@ -900,7 +1097,57 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
     setIntentInfo(null);
     setGuide(null);
     setToolInfo(null);
-  }, [setPreviewLive]);
+  }, [setPreviewLive, stopTimer]);
+
+  // 删除对话：先软删除进回收站；后端在项目正在生成时会回 409 + 中文 message，这里原样弹成提示，不静默吞掉。
+  const deleteProject = useCallback(
+    async (project: Project) => {
+      const title = project.title || "未命名应用";
+      const confirmed = window.confirm(`确定删除对话「${title}」吗？删除后会先进入回收站，保留 3 天后自动清除。`);
+      if (!confirmed) return;
+      try {
+        await api(`/api/projects/${project.id}`, { method: "DELETE" });
+        showToast("已删除，可在回收站恢复");
+        if (activeProjectId === project.id) newProject();
+        await refreshProjects(false);
+      } catch (reason: any) {
+        showToast(reason?.message || "删除失败");
+      }
+    },
+    [activeProjectId, newProject, refreshProjects, showToast],
+  );
+
+  // 回收站恢复：回到正常项目列表。
+  const restoreProject = useCallback(
+    async (project: Project) => {
+      try {
+        await api(`/api/projects/${project.id}/restore`, { method: "POST" });
+        showToast("已恢复到项目列表");
+        await refreshProjects(false);
+        await refreshProjects(true);
+      } catch (reason: any) {
+        showToast(reason?.message || "恢复失败");
+      }
+    },
+    [refreshProjects, showToast],
+  );
+
+  // 回收站彻底删除：二次确认，文案明确不可恢复。
+  const purgeProject = useCallback(
+    async (project: Project) => {
+      const title = project.title || "未命名应用";
+      const confirmed = window.confirm(`彻底删除「${title}」？删除后不可恢复，版本与记录都会一并清除。`);
+      if (!confirmed) return;
+      try {
+        await api(`/api/projects/${project.id}/purge`, { method: "POST" });
+        showToast("已彻底删除");
+        await refreshProjects(true);
+      } catch (reason: any) {
+        showToast(reason?.message || "彻底删除失败");
+      }
+    },
+    [refreshProjects, showToast],
+  );
 
   const copyUrl = useCallback(async (url: string) => {
     try {
@@ -969,6 +1216,13 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
   }, [workspace?.messages, optimisticMessages, activeProjectId]);
   const showIntro = !workspace || (workspace.versions.length === 0 && messages.length === 0 && phase === "idle");
   const pendingPlan = phase === "confirm" && planDraft ? planDraft : null;
+  // 生成期进度：当前阶段取最后一条未完成步骤；90s 没收到新事件提示响应较慢（只提示，不中断请求）。
+  const activeStep = steps.some((step) => !step.done)
+    ? [...steps].reverse().find((step) => !step.done) || steps[steps.length - 1]
+    : steps[steps.length - 1];
+  const slowHint =
+    lastEventAtRef.current != null && Date.now() - lastEventAtRef.current > 90 * 1000;
+  const showRunProgress = phase === "planning" || phase === "generating" || phase === "applying";
 
   return (
     <div className="shell">
@@ -983,40 +1237,91 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
         <button className="sidebar-action" onClick={newProject} type="button">
           <span>+</span> 新对话
         </button>
-        <div className="sidebar-label">
-          <span>项目</span>
-          <span>{projects.length}</span>
+        <div className="sidebar-tabs">
+          <button
+            className={`sidebar-tab ${!trashOpen ? "active" : ""}`}
+            type="button"
+            onClick={() => setTrashOpen(false)}
+          >
+            项目 <span className="sidebar-tab-count">{projects.length}</span>
+          </button>
+          <button
+            className={`sidebar-tab ${trashOpen ? "active" : ""}`}
+            type="button"
+            onClick={() => setTrashOpen(true)}
+          >
+            回收站 <span className="sidebar-tab-count">{trashProjects.length}</span>
+          </button>
         </div>
         <div className="project-list">
-          {projects.length === 0 ? (
+          {trashOpen ? (
+            trashProjects.length === 0 ? (
+              <div className="project-empty">回收站为空，已删除的对话会在这里保留 3 天后自动清除。</div>
+            ) : (
+              trashProjects.map((project) => (
+                <div className="project-item trash-item" key={project.id}>
+                  <div className="project-title">{project.title || "未命名应用"}</div>
+                  <div className="project-meta">
+                    <span>删除于 {formatDate(project.deletedAt || project.updatedAt)}</span>
+                    <span>
+                      {project.daysLeft != null ? `还剩 ${project.daysLeft} 天自动清除` : "即将自动清除"}
+                    </span>
+                  </div>
+                  <div className="trash-actions">
+                    <button className="mini-btn" type="button" onClick={() => restoreProject(project)}>
+                      恢复
+                    </button>
+                    <button className="mini-btn danger" type="button" onClick={() => purgeProject(project)}>
+                      彻底删除
+                    </button>
+                  </div>
+                </div>
+              ))
+            )
+          ) : projects.length === 0 ? (
             <div className="project-empty">还没有项目。描述一个想法，Atoms 会把它变成应用。</div>
           ) : (
             projects.map((project) => (
-              <button
+              <div
                 key={project.id}
-                type="button"
                 className={`project-item ${activeProjectId === project.id ? "active" : ""}`}
+                role="button"
+                tabIndex={0}
                 onClick={() => {
                   // 切项目先清掉上一个会话的临时态，否则气泡/方案卡会串到新会话。
                   setOptimisticMessages([]);
-                  setPhase("idle");
-                  setError("");
-                  setGuide(null);
-                  setDiff(null);
-                  setPlan(null);
-                  setPlanDraft(null);
-                  setSteps([]);
-                  runningSinceRef.current = null;
-                  loadWorkspace(project.id).catch((reason: Error) => setError(reason.message));
+                  resetRunState();
                   setPreviewLive("");
+                  loadWorkspace(project.id).catch((reason: Error) => setError(reason.message));
+                }}
+                onKeyDown={(event: ReactKeyboardEvent<HTMLDivElement>) => {
+                  if (event.key === "Enter") {
+                    setOptimisticMessages([]);
+                    resetRunState();
+                    setPreviewLive("");
+                    loadWorkspace(project.id).catch((reason: Error) => setError(reason.message));
+                  }
                 }}
               >
-                <div className="project-title">{project.title || "未命名应用"}</div>
-                <div className="project-meta">
-                  <span>{project.versionCount} 个版本</span>
-                  <span>{formatDate(project.updatedAt)}</span>
+                <div className="project-main">
+                  <div className="project-title">{project.title || "未命名应用"}</div>
+                  <div className="project-meta">
+                    <span>{project.versionCount} 个版本</span>
+                    <span>{formatDate(project.updatedAt)}</span>
+                  </div>
                 </div>
-              </button>
+                <button
+                  className="mini-btn trash-btn"
+                  type="button"
+                  aria-label="删除对话"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    deleteProject(project);
+                  }}
+                >
+                  删除
+                </button>
+              </div>
             ))
           )}
         </div>
@@ -1197,6 +1502,19 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
                 </div>
               ) : null}
 
+              {showRunProgress ? (
+                <div className="run-progress">
+                  <div className="run-stage">{activeStep?.label || "正在连接模型…"}</div>
+                  <div className="run-meta">
+                    <span>已用时 {elapsedSec} 秒</span>
+                    {charsReceived > 0 ? <span>已收到 {charsReceived} 字</span> : null}
+                    {slowHint ? (
+                      <span className="run-slow">模型响应较慢，已自动重试，可继续等待或稍后重试</span>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
+
               {steps.length > 0 && busy ? (
                 <div className="timeline">
                   {steps.map((step, index) => (
@@ -1244,6 +1562,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
                         setError("");
                         if (diff && applyRunId) applyPatch();
                         else if (plan && runId) confirmPlan();
+                        else if (applyRunId || runId) resumeRun(applyRunId || runId);
                         else startGeneration();
                       }}
                       disabled={busy}
