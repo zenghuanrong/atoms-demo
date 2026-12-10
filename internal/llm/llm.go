@@ -185,6 +185,9 @@ func planText(plan model.Plan) string {
 	if plan.SkillHints != "" {
 		b.WriteString("技能要点：" + plan.SkillHints + "\n")
 	}
+	if plan.Extra != "" {
+		b.WriteString("用户附加要求（必须满足）：\n" + plan.Extra + "\n")
+	}
 	return b.String()
 }
 

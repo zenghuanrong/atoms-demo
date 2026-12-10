@@ -21,6 +21,9 @@ type Plan struct {
 	Kind       string   `json:"kind"` // data | interactive
 	Skill      string   `json:"skill,omitempty"`
 	SkillHints string   `json:"skillHints,omitempty"`
+	// Extra 是用户在方案确认卡里补充的自由文本：模型先出结构化方案，
+	// 用户可以在确认前加任何结构化字段装不下的要求。
+	Extra string `json:"extra,omitempty"`
 }
 
 type Project struct {

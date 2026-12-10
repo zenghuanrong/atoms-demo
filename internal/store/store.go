@@ -130,6 +130,11 @@ ALTER TABLE runs ADD COLUMN IF NOT EXISTS strategy text NOT NULL DEFAULT '';
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS candidate_html text NOT NULL DEFAULT '';
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS diff jsonb;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS note text NOT NULL DEFAULT '';
+-- 运行时步骤：刷新页面后要把「识别意图 / 正在定位代码」这类过程信息恢复回来。
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS steps jsonb NOT NULL DEFAULT '[]'::jsonb;
+-- 回收站：软删除 3 天后由后台任务物理清除。
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+CREATE INDEX IF NOT EXISTS projects_trash_idx ON projects(session_id, deleted_at DESC) WHERE deleted_at IS NOT NULL;
 `
 	_, err := s.pool.Exec(ctx, schema)
 	return err
