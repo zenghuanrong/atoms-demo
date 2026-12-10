@@ -36,6 +36,8 @@ type Project struct {
 	CreatedAt          time.Time `json:"createdAt"`
 	UpdatedAt          time.Time `json:"updatedAt"`
 	VersionCount       int       `json:"versionCount"`
+	// DaysLeft 仅回收站列表返回：软删后剩余保留天数（0~3），正常列表为 0。
+	DaysLeft int `json:"daysLeft,omitempty"`
 }
 
 type Version struct {
@@ -67,17 +69,30 @@ type Workspace struct {
 	Messages []Message `json:"messages"`
 }
 
+// Step 是一次运行过程中的一条进度记录：刷新页面后步骤流靠它恢复。
+// Stage 是稳定英文枚举（plan / code / review / apply / error），Label 是给人看的中文，
+// At 是服务端 UTC RFC3339 时间戳。
+type Step struct {
+	Stage string `json:"stage"`
+	Label string `json:"label"`
+	At    string `json:"at"`
+	// Chars 可选：该步骤时刻已产出字符数，0/省略表示暂无。
+	Chars int `json:"chars,omitempty"`
+}
+
 type Run struct {
-	ID          string    `json:"id"`
-	ProjectID   string    `json:"projectId"`
-	Requirement string    `json:"requirement"`
-	Plan        *Plan     `json:"plan"`
-	Status      string    `json:"status"`
-	Error       string    `json:"error"`
-	InterruptID string    `json:"interruptId"`
-	Mode        string    `json:"mode"` // create | patch
-	CreatedAt   time.Time `json:"createdAt"`
-	UpdatedAt   time.Time `json:"updatedAt"`
+	ID          string          `json:"id"`
+	ProjectID   string          `json:"projectId"`
+	Requirement string          `json:"requirement"`
+	Plan        *Plan           `json:"plan"`
+	Status      string          `json:"status"`
+	Error       string          `json:"error"`
+	InterruptID string          `json:"interruptId"`
+	Mode        string          `json:"mode"` // create | patch
+	Intent      json.RawMessage `json:"intent,omitempty"`
+	Steps       []Step          `json:"steps"`
+	CreatedAt   time.Time       `json:"createdAt"`
+	UpdatedAt   time.Time       `json:"updatedAt"`
 }
 
 type Meta struct {

@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"math"
 	"strings"
 	"time"
 
@@ -186,7 +188,7 @@ func (s *Store) CreateProject(ctx context.Context, sessionID, title string) (*mo
 }
 
 func (s *Store) GetProjectByID(ctx context.Context, id string) (*model.Project, error) {
-	return scanProject(s.pool.QueryRow(ctx, `SELECT id, session_id, title, coalesce(current_version_id,''), coalesce(published_slug,''), coalesce(published_version_id,''), created_at, updated_at FROM projects WHERE id=$1`, id))
+	return scanProject(s.pool.QueryRow(ctx, `SELECT id, session_id, title, coalesce(current_version_id,''), coalesce(published_slug,''), coalesce(published_version_id,''), created_at, updated_at FROM projects WHERE id=$1 AND deleted_at IS NULL`, id))
 }
 
 func (s *Store) GetProject(ctx context.Context, id, sessionID string) (*model.Project, error) {
@@ -200,15 +202,20 @@ func (s *Store) GetProject(ctx context.Context, id, sessionID string) (*model.Pr
 	return p, nil
 }
 
+// GetProjectForSession 按 id + 会话取项目，不排除回收站项目，供恢复 / 物理删除使用。
+func (s *Store) GetProjectForSession(ctx context.Context, id, sessionID string) (*model.Project, error) {
+	return scanProject(s.pool.QueryRow(ctx, `SELECT id, session_id, title, coalesce(current_version_id,''), coalesce(published_slug,''), coalesce(published_version_id,''), created_at, updated_at FROM projects WHERE id=$1 AND session_id=$2`, id, sessionID))
+}
+
 func (s *Store) GetProjectBySlug(ctx context.Context, slug string) (*model.Project, error) {
-	return scanProject(s.pool.QueryRow(ctx, `SELECT id, session_id, title, coalesce(current_version_id,''), coalesce(published_slug,''), coalesce(published_version_id,''), created_at, updated_at FROM projects WHERE published_slug=$1`, slug))
+	return scanProject(s.pool.QueryRow(ctx, `SELECT id, session_id, title, coalesce(current_version_id,''), coalesce(published_slug,''), coalesce(published_version_id,''), created_at, updated_at FROM projects WHERE published_slug=$1 AND deleted_at IS NULL`, slug))
 }
 
 func (s *Store) ListProjects(ctx context.Context, sessionID string) ([]model.Project, error) {
 	rows, err := s.pool.Query(ctx, `
 SELECT p.id, p.session_id, p.title, coalesce(p.current_version_id,''), coalesce(p.published_slug,''), coalesce(p.published_version_id,''), p.created_at, p.updated_at,
        (SELECT count(*) FROM versions v WHERE v.project_id=p.id)
-FROM projects p WHERE p.session_id=$1 ORDER BY p.updated_at DESC LIMIT 50`, sessionID)
+FROM projects p WHERE p.session_id=$1 AND p.deleted_at IS NULL ORDER BY p.updated_at DESC LIMIT 50`, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -480,13 +487,91 @@ func truncate(s string, n int) string {
 	return string(runes[:n])
 }
 
-// LatestPendingRun 找出项目里还没确认的任务，用于刷新页面后恢复待确认状态。
+// activeRunStatuses 是仍在进行中、不能被软删的 run 状态。
+var activeRunStatuses = []string{"planning", "generating", "patching", "applying"}
+
+// CountActiveRuns 返回项目里仍在进行中的 run 数量；软删前用它拦截"正在生成"的项目。
+func (s *Store) CountActiveRuns(ctx context.Context, projectID string) (int, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM runs WHERE project_id=$1 AND status = ANY($2)`, projectID, activeRunStatuses).Scan(&n)
+	return n, err
+}
+
+// AppendRunStep 向 runs.steps 追加一条进度记录（jsonb 数组拼接，绝不覆盖旧步骤）。
+// stage 用稳定英文枚举，label 是中文展示文案；at 取服务端 UTC RFC3339；chars 为可选产出字符数。
+func (s *Store) AppendRunStep(ctx context.Context, runID, stage, label string, chars int) error {
+	step, _ := json.Marshal(model.Step{
+		Stage: stage,
+		Label: label,
+		At:    time.Now().UTC().Format(time.RFC3339),
+		Chars: chars,
+	})
+	_, err := s.pool.Exec(ctx, `UPDATE runs SET steps = steps || $2::jsonb, updated_at=now() WHERE id=$1`, runID, string(step))
+	return err
+}
+
+// UpsertRunStep 同 stage 的最后一步原地更新（label/chars/at），没有则追加；
+// 用于高频进度（如流式写作），避免步骤流被刷爆。
+func (s *Store) UpsertRunStep(ctx context.Context, runID, stage, label string, chars int) error {
+	var stepsRaw []byte
+	err := s.pool.QueryRow(ctx, `SELECT coalesce(steps,'[]'::jsonb) FROM runs WHERE id=$1`, runID).Scan(&stepsRaw)
+	if err != nil {
+		return err
+	}
+	var steps []model.Step
+	_ = json.Unmarshal(stepsRaw, &steps)
+	step := model.Step{Stage: stage, Label: label, At: time.Now().UTC().Format(time.RFC3339), Chars: chars}
+	if n := len(steps); n > 0 && steps[n-1].Stage == stage {
+		steps[n-1] = step
+	} else {
+		steps = append(steps, step)
+	}
+	b, _ := json.Marshal(steps)
+	_, err = s.pool.Exec(ctx, `UPDATE runs SET steps=$2::jsonb, updated_at=now() WHERE id=$1`, runID, string(b))
+	return err
+}
+
+// IsRunActive 判断 run 是否仍处于进行中状态。
+func (s *Store) IsRunActive(ctx context.Context, runID string) (bool, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM runs WHERE id=$1 AND status = ANY($2)`, runID, activeRunStatuses).Scan(&n)
+	return n > 0, err
+}
+
+// MarkRunError 把 run 置为 error 终态并附可重试提示，同时追加一条 error 步骤。
+func (s *Store) MarkRunError(ctx context.Context, runID, message string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE runs SET status='error', error=$2, updated_at=now() WHERE id=$1`, runID, message)
+	if err != nil {
+		return err
+	}
+	return s.AppendRunStep(ctx, runID, "error", message, 0)
+}
+
+// MarkActiveRunsError 批量把进行中的 run 标成 error（启动自愈：重启必然中断这批任务）。
+// 返回被标记的条数。
+func (s *Store) MarkActiveRunsError(ctx context.Context, message string) (int, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE runs SET status='error', error=$2, updated_at=now() WHERE status = ANY($1)`, activeRunStatuses, message)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+// LatestPendingRun 找出项目里还需要前端恢复的任务，用于刷新页面后还原待确认 / 待应用 /
+// 进行中 / 失败等状态。判定口径：
+//   - awaiting_confirm：方案卡；awaiting_apply：diff 卡；
+//   - planning/generating/patching/applying：进行中（5 分钟内有更新才算，避免卡死 run 一直挂着）；
+//   - error：失败气泡（5 分钟内的最近一次错误也带出来，超时后不再恢复，避免旧错误反复出现）。
 func (s *Store) LatestPendingRun(ctx context.Context, projectID string) (*model.Run, error) {
 	var r model.Run
-	var planRaw []byte
-	err := s.pool.QueryRow(ctx, `SELECT id, project_id, requirement, coalesce(plan,'null'::jsonb), status, error, interrupt_id, mode, created_at, updated_at
-FROM runs WHERE project_id=$1 AND (status IN ('awaiting_apply','awaiting_confirm') OR (status = 'generating' AND updated_at > now() - interval '5 minutes')) ORDER BY created_at DESC LIMIT 1`, projectID).
-		Scan(&r.ID, &r.ProjectID, &r.Requirement, &planRaw, &r.Status, &r.Error, &r.InterruptID, &r.Mode, &r.CreatedAt, &r.UpdatedAt)
+	var planRaw, intentRaw, stepsRaw []byte
+	err := s.pool.QueryRow(ctx, `SELECT id, project_id, requirement, coalesce(plan,'null'::jsonb), status, error, interrupt_id, mode, intent, coalesce(steps,'[]'::jsonb), created_at, updated_at
+FROM runs WHERE project_id=$1 AND (
+  status IN ('awaiting_apply','awaiting_confirm')
+  OR (status = ANY($2) AND updated_at > now() - interval '5 minutes')
+  OR (status = 'error' AND updated_at > now() - interval '5 minutes')
+) ORDER BY created_at DESC LIMIT 1`, projectID, activeRunStatuses).
+		Scan(&r.ID, &r.ProjectID, &r.Requirement, &planRaw, &r.Status, &r.Error, &r.InterruptID, &r.Mode, &intentRaw, &stepsRaw, &r.CreatedAt, &r.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -498,6 +583,46 @@ FROM runs WHERE project_id=$1 AND (status IN ('awaiting_apply','awaiting_confirm
 		if err := json.Unmarshal(planRaw, &p); err == nil {
 			r.Plan = &p
 		}
+	}
+	if len(intentRaw) > 0 && string(intentRaw) != "null" {
+		r.Intent = intentRaw
+	}
+	if len(stepsRaw) > 0 {
+		_ = json.Unmarshal(stepsRaw, &r.Steps)
+	}
+	if r.Steps == nil {
+		r.Steps = []model.Step{}
+	}
+	return &r, nil
+}
+
+// LatestRun 返回项目最近一次 run（不限状态），pending 用它判断是否卡在进行中需要兜底。
+func (s *Store) LatestRun(ctx context.Context, projectID string) (*model.Run, error) {
+	var r model.Run
+	var planRaw, intentRaw, stepsRaw []byte
+	err := s.pool.QueryRow(ctx, `SELECT id, project_id, requirement, coalesce(plan,'null'::jsonb), status, error, interrupt_id, mode, intent, coalesce(steps,'[]'::jsonb), created_at, updated_at
+FROM runs WHERE project_id=$1 ORDER BY created_at DESC LIMIT 1`, projectID).
+		Scan(&r.ID, &r.ProjectID, &r.Requirement, &planRaw, &r.Status, &r.Error, &r.InterruptID, &r.Mode, &intentRaw, &stepsRaw, &r.CreatedAt, &r.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(planRaw) > 0 && string(planRaw) != "null" {
+		var p model.Plan
+		if err := json.Unmarshal(planRaw, &p); err == nil {
+			r.Plan = &p
+		}
+	}
+	if len(intentRaw) > 0 && string(intentRaw) != "null" {
+		r.Intent = intentRaw
+	}
+	if len(stepsRaw) > 0 {
+		_ = json.Unmarshal(stepsRaw, &r.Steps)
+	}
+	if r.Steps == nil {
+		r.Steps = []model.Step{}
 	}
 	return &r, nil
 }
@@ -591,4 +716,141 @@ func (s *Store) Set(ctx context.Context, id string, value []byte) error {
 func (s *Store) Delete(ctx context.Context, id string) error {
 	_, err := s.pool.Exec(ctx, `DELETE FROM checkpoints WHERE id=$1`, id)
 	return err
+}
+
+// --- 回收站：软删 / 恢复 / 列表 / 物理删除 / 后台清扫 ---
+
+// RetentionHours 回收站保留时长：软删超过 72 小时由后台任务物理删除。
+const RetentionHours = 72
+
+// daysLeft 计算软删后剩余保留天数：按剩余秒数向上取整到天，下限 0、上限 3。
+// 口径与 RetentionHours 保持一致，纯函数便于单测。
+func daysLeft(deletedAt, now time.Time) int {
+	remaining := RetentionHours*time.Hour - now.Sub(deletedAt)
+	if remaining <= 0 {
+		return 0
+	}
+	days := int(math.Ceil(remaining.Hours() / 24))
+	if max := RetentionHours / 24; days > max {
+		days = max
+	}
+	if days < 0 {
+		days = 0
+	}
+	return days
+}
+
+// SoftDeleteProject 软删项目：只写 deleted_at，子数据保留。
+func (s *Store) SoftDeleteProject(ctx context.Context, id string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE projects SET deleted_at=now(), updated_at=now() WHERE id=$1 AND deleted_at IS NULL`, id)
+	return err
+}
+
+// RestoreProject 从回收站恢复：清空 deleted_at。
+func (s *Store) RestoreProject(ctx context.Context, id string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE projects SET deleted_at=NULL, updated_at=now() WHERE id=$1`, id)
+	return err
+}
+
+// ListTrashProjects 只返回已删项目，按 deleted_at DESC，每个项目带 daysLeft。
+func (s *Store) ListTrashProjects(ctx context.Context, sessionID string) ([]model.Project, error) {
+	rows, err := s.pool.Query(ctx, `
+SELECT p.id, p.session_id, p.title, coalesce(p.current_version_id,''), coalesce(p.published_slug,''), coalesce(p.published_version_id,''), p.created_at, p.updated_at, p.deleted_at,
+       (SELECT count(*) FROM versions v WHERE v.project_id=p.id)
+FROM projects p WHERE p.session_id=$1 AND p.deleted_at IS NOT NULL ORDER BY p.deleted_at DESC LIMIT 50`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.Project{}
+	now := time.Now()
+	for rows.Next() {
+		var p model.Project
+		var deletedAt *time.Time
+		if err := rows.Scan(&p.ID, &p.SessionID, &p.Title, &p.CurrentVersionID, &p.PublishedSlug, &p.PublishedVersionID, &p.CreatedAt, &p.UpdatedAt, &deletedAt, &p.VersionCount); err != nil {
+			return nil, err
+		}
+		if deletedAt != nil {
+			p.DaysLeft = daysLeft(*deletedAt, now)
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// purgeOrder 物理删除固定顺序：tool_calls → checkpoints → records → messages →
+// runs → versions → projects。checkpoints 无 project_id，按 runs.id 集合关联，
+// 所以必须在删 runs 之前执行。
+var purgeOrder = []string{
+	`DELETE FROM tool_calls WHERE project_id=$1`,
+	`DELETE FROM checkpoints WHERE id IN (SELECT id FROM runs WHERE project_id=$1)`,
+	`DELETE FROM records WHERE project_id=$1`,
+	`DELETE FROM messages WHERE project_id=$1`,
+	`DELETE FROM runs WHERE project_id=$1`,
+	`DELETE FROM versions WHERE project_id=$1`,
+	`DELETE FROM projects WHERE id=$1`,
+}
+
+// PurgeProject 在单事务内按固定顺序物理删除项目及其全部子数据。
+func (s *Store) PurgeProject(ctx context.Context, projectID string) error {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	for _, q := range purgeOrder {
+		if _, err := tx.Exec(ctx, q, projectID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// SweepExpired 物理删除 deleted_at 早于 ttl 的项目，返回本次删除条数。
+func (s *Store) SweepExpired(ctx context.Context, ttl time.Duration) (int, error) {
+	cutoff := time.Now().Add(-ttl)
+	rows, err := s.pool.Query(ctx, `SELECT id FROM projects WHERE deleted_at IS NOT NULL AND deleted_at < $1`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, id := range ids {
+		if err := s.PurgeProject(ctx, id); err != nil {
+			log.Printf("物理删除回收站项目 %s 失败: %v", id, err)
+			continue
+		}
+		n++
+	}
+	return n, nil
+}
+
+// StartTrashSweeper 后台按 interval 清扫回收站，ctx 取消时退出；ttl 为保留时长。
+func (s *Store) StartTrashSweeper(ctx context.Context, interval, ttl time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			n, err := s.SweepExpired(ctx, ttl)
+			if err != nil {
+				log.Printf("回收站清扫失败: %v", err)
+			} else if n > 0 {
+				log.Printf("回收站清扫：物理删除 %d 个过期项目", n)
+			}
+		}
+	}
 }

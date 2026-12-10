@@ -23,19 +23,28 @@ func env(key, fallback string) string {
 }
 
 func main() {
-	ctx := context.Background()
+	rootCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
 		log.Fatal("缺少 DATABASE_URL")
 	}
-	st, err := store.New(ctx, dbURL)
+	st, err := store.New(rootCtx, dbURL)
 	if err != nil {
 		log.Fatalf("连接数据库失败: %v", err)
 	}
 	defer st.Close()
-	if err := st.Migrate(ctx); err != nil {
+	if err := st.Migrate(rootCtx); err != nil {
 		log.Fatalf("初始化数据库失败: %v", err)
 	}
+	// 启动自愈：服务重启必然中断上一轮还在进行中的 run，批量标成 error 可重试，避免幽灵任务永久卡住。
+	if n, err := st.MarkActiveRunsError(rootCtx, "生成中断：服务已重启，任务未完成。点重试即可"); err != nil {
+		log.Printf("启动自愈标记失败: %v", err)
+	} else if n > 0 {
+		log.Printf("启动自愈：把 %d 个中断中的任务标为 error", n)
+	}
+	// 后台每 10 分钟清扫一次回收站：软删超过 72 小时的项目物理删除；进程退出随 rootCtx 取消。
+	go st.StartTrashSweeper(rootCtx, 10*time.Minute, 72*time.Hour)
 
 	client := &llm.Client{
 		GatewayURL: os.Getenv("MODEL_GATEWAY_URL"),
@@ -46,11 +55,11 @@ func main() {
 	if client.GatewayURL == "" && (client.BaseURL == "" || client.APIKey == "") {
 		log.Printf("警告：未配置模型网关或 Ark key，生成接口会失败")
 	}
-	g, err := graph.New(ctx, st, client)
+	g, err := graph.New(rootCtx, st, client)
 	if err != nil {
 		log.Fatalf("初始化 Eino 图失败: %v", err)
 	}
-	pg, err := graph.NewPatch(ctx, st, client)
+	pg, err := graph.NewPatch(rootCtx, st, client)
 	if err != nil {
 		log.Fatalf("初始化增量修改图失败: %v", err)
 	}
@@ -81,7 +90,8 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	cancel() // 通知后台清扫协程退出
+	shutdownCtx, cancelHTTP := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelHTTP()
 	_ = httpServer.Shutdown(shutdownCtx)
 }
