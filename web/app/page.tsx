@@ -744,30 +744,28 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
       return;
     }
     if (event === "step") {
+      // 「正在写代码」和它的行数进度属于同一条步骤：第一次出现就占一行显示 0 行，
+      // 后续所有进度都在这行原地改数字，绝不追加新行。
+      const progressStage = data.stage === "writing" || data.stage === "generate";
       const hasProgress = typeof data.lines === "number" || typeof data.chars === "number";
-      if (hasProgress) {
-        // 带行数的进度事件原地更新当前阶段行，数字在同一行跳动，避免几百条事件刷出几百行。
+      if (progressStage || hasProgress) {
         const lines = linesOf(data);
         setLinesReceived(lines);
         setSteps((previous) => {
-          if (previous.length === 0) {
-            return [
-              {
-                label: data.label || STAGE_LABEL[data.stage] || "处理中",
-                stage: data.stage,
-                lines: lines || undefined,
-              },
-            ];
-          }
+          const label = data.label || STAGE_LABEL[data.stage] || "处理中";
           const next = [...previous];
-          const last = next.length - 1;
-          next[last] = {
-            ...next[last],
-            label: data.label || next[last].label,
-            stage: data.stage,
-            lines: lines || undefined,
-          };
-          return next;
+          let index = -1;
+          for (let i = next.length - 1; i >= 0; i -= 1) {
+            if (next[i].stage === "writing" || next[i].stage === "generate") {
+              index = i;
+              break;
+            }
+          }
+          if (index >= 0) {
+            next[index] = { ...next[index], label, stage: "writing", lines };
+            return next;
+          }
+          return [...next.map((step) => ({ ...step, done: true })), { label, stage: "writing", lines }];
         });
       } else {
         setLinesReceived(0);

@@ -65,12 +65,12 @@ func (s *Service) recordWriting(ctx context.Context, chars, lines int) {
 	if rid := runID(ctx); rid != "" {
 		_ = s.Store.UpsertRunStep(ctx, rid, "writing", label, chars, lines)
 	}
-	payload := map[string]any{"stage": "writing", "label": label}
+	// lines 必须无条件带上：早期实现只在 lines>0 时才塞字段，导致第一帧
+	// （0 行）被前端当成普通步骤另起一行，于是步骤流里出现"正在写代码"和
+	// "正在写代码 · 已生成 0 行"两条，之后才在同一行跳动。
+	payload := map[string]any{"stage": "writing", "label": label, "lines": lines}
 	if chars > 0 {
 		payload["chars"] = chars
-	}
-	if lines > 0 {
-		payload["lines"] = lines
 	}
 	emit(ctx, "step", payload)
 }
