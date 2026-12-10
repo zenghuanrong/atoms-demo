@@ -168,8 +168,8 @@ func sizeGuidance(plan model.Plan) string {
 	return "本次复杂度档位：" + t.Key + "（目标体积 " + t.Target + "）。" + t.Advice
 }
 
-// Generate 调模型生成应用。onProgress 可选：流式写作中按节流回调已收字符数，传 nil 表示不需要进度。
-func (c *Client) Generate(ctx context.Context, requirement string, plan model.Plan, previousHTML string, onProgress func(int)) (string, model.Meta, error) {
+// Generate 调模型生成应用。onProgress 可选：流式写作中按节流回调已收字符数与行数，传 nil 表示不需要进度。
+func (c *Client) Generate(ctx context.Context, requirement string, plan model.Plan, previousHTML string, onProgress func(int, int)) (string, model.Meta, error) {
 	started := time.Now()
 	if c.GatewayURL != "" {
 		html, chars, err := c.callGateway(ctx, requirement, plan, previousHTML)
@@ -344,7 +344,7 @@ func parseGatewaySSE(body io.Reader) (string, int, error) {
 	return artifact.HTML, artifact.Meta.Chars, nil
 }
 
-func (c *Client) callArk(ctx context.Context, requirement string, plan model.Plan, previousHTML string, onProgress func(int)) (string, error) {
+func (c *Client) callArk(ctx context.Context, requirement string, plan model.Plan, previousHTML string, onProgress func(int, int)) (string, error) {
 	user := "需求：" + requirement + "\n\n已确认方案：\n" + planText(plan) + "\n" + sizeGuidance(plan) + "\n请直接生成应用。"
 	if previousHTML != "" {
 		user = "这是上一版应用的完整 HTML：\n\n" + previousHTML + "\n\n修改要求：" + requirement + "\n\n已确认方案：\n" + planText(plan) + "\n" + sizeGuidance(plan) + "\n请输出修改后的完整 HTML，未要求改动的部分保持原样。"
@@ -408,7 +408,7 @@ const (
 // 只取 delta.content，忽略 reasoning_content；[DONE] 或流结束即收工。
 // 阶段超时：首字节 90 秒、读流空闲 60 秒；这两类超时自动重试一次（新建连接、同一 body），
 // 其余错误（HTTP 状态、空返回）不重试。父 ctx 取消立即返回。
-func (c *Client) streamChat(ctx context.Context, body map[string]any, onProgress func(int)) (string, error) {
+func (c *Client) streamChat(ctx context.Context, body map[string]any, onProgress func(int, int)) (string, error) {
 	for attempt := 0; attempt < 2; attempt++ {
 		out, err := c.streamChatOnce(ctx, body, onProgress)
 		if err == nil {
@@ -421,7 +421,7 @@ func (c *Client) streamChat(ctx context.Context, body map[string]any, onProgress
 	return "", fmt.Errorf("模型响应超时，已重试一次仍无响应，请稍后重试")
 }
 
-func (c *Client) streamChatOnce(ctx context.Context, body map[string]any, onProgress func(int)) (string, error) {
+func (c *Client) streamChatOnce(ctx context.Context, body map[string]any, onProgress func(int, int)) (string, error) {
 	raw, _ := json.Marshal(body)
 	url := strings.TrimRight(c.BaseURL, "/") + "/chat/completions"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
@@ -460,8 +460,8 @@ func (c *Client) streamChatOnce(ctx context.Context, body map[string]any, onProg
 	}()
 
 	var b strings.Builder
-	var chars int32
-	// 进度回调：每 2 秒最多推一次已收字符数；结束时补一次终值。
+	var chars, lineCount int32
+	// 进度回调：每 2 秒最多推一次已收字符数与行数；结束时补一次终值。
 	if onProgress != nil {
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
@@ -471,11 +471,11 @@ func (c *Client) streamChatOnce(ctx context.Context, body map[string]any, onProg
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					onProgress(int(atomic.LoadInt32(&chars)))
+					onProgress(int(atomic.LoadInt32(&chars)), int(atomic.LoadInt32(&lineCount)))
 				}
 			}
 		}()
-		defer func() { onProgress(int(atomic.LoadInt32(&chars))) }()
+		defer func() { onProgress(int(atomic.LoadInt32(&chars)), int(atomic.LoadInt32(&lineCount))) }()
 	}
 	firstByte := time.NewTimer(streamFirstByteTimeout)
 	defer firstByte.Stop()
@@ -524,6 +524,7 @@ func (c *Client) streamChatOnce(ctx context.Context, body map[string]any, onProg
 						for _, ch := range chunk.Choices {
 							b.WriteString(ch.Delta.Content)
 							atomic.AddInt32(&chars, int32(len(ch.Delta.Content)))
+							atomic.AddInt32(&lineCount, int32(strings.Count(ch.Delta.Content, "\n")))
 						}
 					}
 				}

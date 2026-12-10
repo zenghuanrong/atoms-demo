@@ -24,14 +24,17 @@ type PatchService struct {
 	run   compose.Runnable[string, *model.Result]
 }
 
-// recordStep 把进度步骤同时落库（runs.steps 追加）并推给 SSE。chars 为可选产出字符数。
-func (s *PatchService) recordStep(ctx context.Context, stage, label string, chars int) {
+// recordStep 把进度步骤同时落库（runs.steps 追加）并推给 SSE。chars/lines 为可选产出进度。
+func (s *PatchService) recordStep(ctx context.Context, stage, label string, chars, lines int) {
 	if rid := runID(ctx); rid != "" {
-		_ = s.Store.AppendRunStep(ctx, rid, stage, label, chars)
+		_ = s.Store.AppendRunStep(ctx, rid, stage, label, chars, lines)
 	}
 	payload := map[string]any{"stage": stage, "label": label}
 	if chars > 0 {
 		payload["chars"] = chars
+	}
+	if lines > 0 {
+		payload["lines"] = lines
 	}
 	emit(ctx, "step", payload)
 }
@@ -89,7 +92,7 @@ func (s *PatchService) patchNode(ctx context.Context, requirement string) (strin
 	}
 	prevHTML := previous.HTML
 
-	s.recordStep(ctx, "apply", "正在定位要改的代码", 0)
+	s.recordStep(ctx, "apply", "正在定位要改的代码", 0, 0)
 	candidate, strategy, note := "", "patch", ""
 	if s.LLM.CanPatch() {
 		out, perr := s.tryPatch(ctx, requirement, *plan, prevHTML)
@@ -106,7 +109,7 @@ func (s *PatchService) patchNode(ctx context.Context, requirement string) (strin
 
 	if candidate == "" {
 		strategy = "rewrite"
-		s.recordStep(ctx, "review", "改为整体重写（保留校验）", 0)
+		s.recordStep(ctx, "review", "改为整体重写（保留校验）", 0, 0)
 		raw, _, gerr := s.LLM.Generate(ctx, requirement, *plan, prevHTML, nil)
 		if gerr != nil {
 			return "", gerr
@@ -129,7 +132,7 @@ func (s *PatchService) patchNode(ctx context.Context, requirement string) (strin
 		return "", err
 	}
 	_ = s.Store.SetRunPlan(ctx, rid, *plan, "awaiting_apply")
-	s.recordStep(ctx, "review", "修改方案已生成，等待确认", len(candidate))
+	s.recordStep(ctx, "review", "修改方案已生成，等待确认", len(candidate), 0)
 	emit(ctx, "diff", map[string]any{
 		"runId":       rid,
 		"mode":        strategy,
@@ -155,7 +158,7 @@ func (s *PatchService) tryPatch(ctx context.Context, requirement string, plan mo
 	if err != nil {
 		return "", err
 	}
-	s.recordStep(ctx, "apply", fmt.Sprintf("模型只改了 %d 处，补丁文本 %d 字符", len(blocks), meta.Chars), 0)
+	s.recordStep(ctx, "apply", fmt.Sprintf("模型只改了 %d 处，补丁文本 %d 字符", len(blocks), meta.Chars), 0, 0)
 	return out, nil
 }
 
@@ -186,7 +189,7 @@ func (s *PatchService) applyNode(ctx context.Context, candidate string) (*model.
 	if !check.OK {
 		return nil, fmt.Errorf("最终校验未通过：%s", validate.ErrorText(check))
 	}
-	s.recordStep(ctx, "review", "正在保存为新版本", len(candidate))
+	s.recordStep(ctx, "review", "正在保存为新版本", len(candidate), 0)
 	version, err := s.Store.CreateVersion(ctx, run.ProjectID, *plan, candidate, "增量修改 v", s.LLM.ModelName())
 	if err != nil {
 		return nil, err

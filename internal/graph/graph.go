@@ -43,28 +43,34 @@ func emit(ctx context.Context, event string, payload any) {
 }
 
 // recordStep 把进度步骤同时落库（runs.steps 追加）并推给 SSE，刷新页面后可恢复步骤流。
-// chars 为可选的已产出字符数，0 表示暂无。
-func (s *Service) recordStep(ctx context.Context, stage, label string, chars int) {
+// chars/lines 为可选产出进度，0 表示暂无。
+func (s *Service) recordStep(ctx context.Context, stage, label string, chars, lines int) {
 	if rid := runID(ctx); rid != "" {
-		_ = s.Store.AppendRunStep(ctx, rid, stage, label, chars)
+		_ = s.Store.AppendRunStep(ctx, rid, stage, label, chars, lines)
 	}
 	payload := map[string]any{"stage": stage, "label": label}
 	if chars > 0 {
 		payload["chars"] = chars
 	}
+	if lines > 0 {
+		payload["lines"] = lines
+	}
 	emit(ctx, "step", payload)
 }
 
 // recordWriting 流式写作进度：同 stage 原地更新最后一条 writing 步骤（落库 + SSE），
-// 高频进度不刷爆步骤流。
-func (s *Service) recordWriting(ctx context.Context, chars int) {
-	label := fmt.Sprintf("正在写代码 · 已生成 %d 字", chars)
+// 高频进度不刷爆步骤流。进度口径以行数为主，chars 保留供前端兜底。
+func (s *Service) recordWriting(ctx context.Context, chars, lines int) {
+	label := fmt.Sprintf("正在写代码 · 已生成 %d 行", lines)
 	if rid := runID(ctx); rid != "" {
-		_ = s.Store.UpsertRunStep(ctx, rid, "writing", label, chars)
+		_ = s.Store.UpsertRunStep(ctx, rid, "writing", label, chars, lines)
 	}
 	payload := map[string]any{"stage": "writing", "label": label}
 	if chars > 0 {
 		payload["chars"] = chars
+	}
+	if lines > 0 {
+		payload["lines"] = lines
 	}
 	emit(ctx, "step", payload)
 }
@@ -121,7 +127,7 @@ func (s *Service) planNode(ctx context.Context, requirement string) (*model.Plan
 	if run == nil {
 		return nil, fmt.Errorf("run not found")
 	}
-	s.recordStep(ctx, "plan", "正在拆解需求，生成方案", 0)
+	s.recordStep(ctx, "plan", "正在拆解需求，生成方案", 0, 0)
 	plan := planner.BuildWithSkill(requirement)
 	if prev := s.currentPlan(ctx, run.ProjectID); prev != nil {
 		plan = *prev
@@ -161,9 +167,9 @@ func (s *Service) generateNode(ctx context.Context, plan *model.Plan) (*model.Dr
 			previousHTML = version.HTML
 		}
 	}
-	s.recordStep(ctx, "code", "正在写代码", 0)
+	s.recordStep(ctx, "code", "正在写代码", 0, 0)
 	gctx, cancelGen := context.WithTimeout(ctx, callBudget)
-	raw, meta, err := s.LLM.Generate(gctx, run.Requirement, *plan, previousHTML, func(chars int) { s.recordWriting(ctx, chars) })
+	raw, meta, err := s.LLM.Generate(gctx, run.Requirement, *plan, previousHTML, func(chars, lines int) { s.recordWriting(ctx, chars, lines) })
 	cancelGen()
 	if err != nil {
 		return nil, err
@@ -181,7 +187,7 @@ func (s *Service) generateNode(ctx context.Context, plan *model.Plan) (*model.Dr
 
 	for attempts := 1; attempts <= 2 && !check.OK; attempts++ {
 		log.Printf("生成校验未通过（第 %d 轮）：%s", attempts, strings.Join(check.Errors, "；"))
-		s.recordStep(ctx, "review", fmt.Sprintf("校验未通过，正在修复（第 %d 轮）", attempts), 0)
+		s.recordStep(ctx, "review", fmt.Sprintf("校验未通过，正在修复（第 %d 轮）", attempts), 0, 0)
 		// 产物被截断（没有 </html>）时不要整份重写：重写等于再花一次完整生成的时间，
 		// 预算根本不够。改成让模型从断点续写，把成本压到剩余的那一小段。
 		if !completeHTML(html) {
@@ -238,7 +244,7 @@ func (s *Service) validateNode(ctx context.Context, draft *model.Draft) (*model.
 	if !check.OK {
 		return nil, fmt.Errorf("最终校验未通过：%s", strings.Join(check.Errors, "；"))
 	}
-	s.recordStep(ctx, "review", "正在保存版本", draft.Meta.Chars)
+	s.recordStep(ctx, "review", "正在保存版本", draft.Meta.Chars, 0)
 	version, err := s.Store.CreateVersion(ctx, run.ProjectID, draft.Plan, draft.HTML, "生成 v", s.LLM.ModelName())
 	if err != nil {
 		return nil, err
