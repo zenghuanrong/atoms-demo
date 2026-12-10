@@ -68,9 +68,11 @@ func Build(requirement string) model.Plan {
 	}
 	views := []string{"主视图"}
 	if kind == "data" {
-		views = []string{"列表", "新增/编辑"}
+		views = []string{"列表", "新增/编辑", "详情"}
 	} else if strings.Contains(req, "计算器") {
 		views = []string{"计算器"}
+	} else if strings.Contains(req, "游戏") || strings.Contains(req, "沙盘") || strings.Contains(req, "模拟") {
+		views = []string{"开始界面", "主画面", "结算"}
 	}
 	summary := req
 	if len([]rune(summary)) > 80 {
@@ -192,7 +194,7 @@ func defaultFields(req string) []string {
 }
 
 func detectKind(req string, fields []string) string {
-	interactive := []string{"计算器", "时钟", "计时器", "画板", "游戏", "抽奖", "转盘", "音乐", "视频"}
+	interactive := []string{"计算器", "时钟", "计时器", "画板", "游戏", "抽奖", "转盘", "音乐", "视频", "沙盘", "模拟", "粒子", "五子棋", "俄罗斯方块", "贪吃蛇", "扫雷", "打砖块"}
 	for _, word := range interactive {
 		if strings.Contains(req, word) {
 			return "interactive"

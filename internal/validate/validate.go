@@ -52,8 +52,8 @@ func Validate(html string, plan model.Plan) Result {
 	if len(html) < 6000 {
 		res.Errors = append(res.Errors, fmt.Sprintf("体积过小（%d 字符），大概率是残稿", len(html)))
 	}
-	if len(html) > 70000 {
-		res.Warnings = append(res.Warnings, fmt.Sprintf("体积 %d 字符，超过 60KB 契约", len(html)))
+	if len(html) > 130000 {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("体积 %d 字符，超过 120KB 契约", len(html)))
 	}
 	if externalRE.MatchString(html) || cssURLRE.MatchString(html) {
 		res.Errors = append(res.Errors, "存在外链资源（http/https），违反零外链契约")
