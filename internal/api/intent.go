@@ -74,13 +74,7 @@ func (s *Server) resolveIntentWith(r *http.Request, projectID string, hasVersion
 		return in
 	}
 	out := intent.ApplyVerdict(in, verdict, reason)
-	if out.Kind == intent.KindModify && !hasVersion {
-		// 没有版本时没东西可修，按新建处理。
-		out.Kind = intent.KindNewApp
-		out.Action = intent.ActionGenerate
-		out.Label = "新建应用"
-		out.Reason = "本地未命中，模型判定为新建（项目还没有版本）"
-	}
+	out = intent.EnsureRunnable(out, hasVersion)
 	if out.Kind == intent.KindModify && out.Skill == "" {
 		out = withProjectSkill(r, s, projectID, out)
 	}

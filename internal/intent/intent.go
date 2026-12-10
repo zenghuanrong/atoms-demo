@@ -328,3 +328,16 @@ func ApplyVerdict(local Result, verdict, reason string) Result {
 	}
 	return local
 }
+
+// EnsureRunnable 保证结论一定可执行：项目还没有版本时没东西可修，
+// 模型即使判成 revise 也按新建处理，避免前端拿着 revise 去调修改接口被 409。
+func EnsureRunnable(in Result, hasVersion bool) Result {
+	if in.Kind == KindModify && !hasVersion {
+		in.Kind = KindNewApp
+		in.Action = ActionGenerate
+		in.Label = "新建应用"
+		in.Reason = "本地未命中，模型判定为新建（项目还没有版本）"
+		in.Confidence = 0.7
+	}
+	return in
+}

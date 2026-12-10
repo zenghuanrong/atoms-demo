@@ -34,3 +34,15 @@ func TestApplyVerdictNoneKeepsClarify(t *testing.T) {
 		t.Fatalf("模型判 none 时应保持本地结论，实际 %s/%s", out.Kind, out.Action)
 	}
 }
+
+func TestEnsureRunnableDowngradesWithoutVersion(t *testing.T) {
+	revise := Result{Kind: KindModify, Action: ActionRevise, Label: "增量修改"}
+	out := EnsureRunnable(revise, false)
+	if out.Action != ActionGenerate || out.Kind != KindNewApp {
+		t.Fatalf("没有版本时应当降级为新建，实际 %s/%s", out.Kind, out.Action)
+	}
+	kept := EnsureRunnable(revise, true)
+	if kept.Action != ActionRevise {
+		t.Fatalf("有版本时不该被降级，实际 %s", kept.Action)
+	}
+}
