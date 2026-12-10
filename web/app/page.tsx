@@ -77,6 +77,18 @@ const TEMPLATES = [
     requirement:
       "做一个经典俄罗斯方块游戏：键盘方向键控制，手机触屏也能玩；七种方块都可以旋转；消行计分，分数越高下落速度越快；游戏结束后可以填昵称，进入最高分排行榜。",
   },
+  {
+    title: "销售数据看板",
+    desc: "指标卡、SVG 图表、明细表筛选排序",
+    requirement:
+      "做一个销售数据看板：顶部四个指标卡（本月销售额、订单数、客单价、完成率），中间用 SVG 画月度趋势折线图和分类占比柱状图，下面是订单明细表，支持按时间范围筛选、按金额排序、按关键词搜索。",
+  },
+  {
+    title: "在线画板",
+    desc: "Canvas 绘制、撤销重做、导出 PNG",
+    requirement:
+      "做一个在线画板：Canvas 自由绘制，可以选画笔颜色和粗细，支持橡皮擦、撤销和重做、一键清空，能把画布导出成 PNG 下载，手机触屏也要能画。",
+  },
 ];
 
 const STAGE_LABEL: Record<string, string> = {
@@ -1497,7 +1509,11 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
                       <div className="message-avatar">A</div>
                       <div className="message-bubble">
                         已生成 {message.payload?.seq ? `v${message.payload.seq}` : "新版本"}，
-                        {message.payload?.chars ? ` ${message.payload.chars} 字符，` : ""}
+                        {message.payload?.lines
+                          ? ` ${message.payload.lines} 行代码，`
+                          : message.payload?.chars
+                            ? ` ${Math.max(1, Math.floor(message.payload.chars / 40))} 行代码，`
+                            : ""}
                         右侧可以直接试用。
                       </div>
                     </div>
@@ -1732,12 +1748,14 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
               {selectedVersion ? (
                 <>
                   <span className="chip">v{selectedVersion.seq}</span>
-                  <span className="chip">{selectedVersion.chars} 字符</span>
+                  <span className="chip">
+                    {selectedVersion.lines || Math.max(1, Math.floor((selectedVersion.chars || 0) / 40))} 行
+                  </span>
                   <span className="chip">{selectedVersion.model || "model"}</span>
                   {currentVersion?.id === selectedVersion.id ? <span className="chip good">当前版本</span> : null}
                 </>
               ) : (
-                <span>生成后这里会显示版本、字符数和模型信息。</span>
+                <span>生成后这里会显示版本、代码行数和模型信息。</span>
               )}
             </div>
 

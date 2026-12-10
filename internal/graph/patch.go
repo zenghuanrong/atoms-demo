@@ -213,6 +213,7 @@ func (s *PatchService) applyNode(ctx context.Context, candidate string) (*model.
 		"versionId": version.ID,
 		"seq":       version.Seq,
 		"chars":     version.Chars,
+		"lines":     store.Lines(candidate),
 	})
 	result := &model.Result{VersionID: version.ID, HTML: candidate, Meta: model.Meta{Chars: len(candidate), Model: s.LLM.ModelName()}}
 	emit(ctx, "artifact", map[string]any{

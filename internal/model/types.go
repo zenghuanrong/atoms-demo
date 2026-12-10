@@ -50,6 +50,7 @@ type Version struct {
 	Summary   string    `json:"summary"`
 	Model     string    `json:"model"`
 	Chars     int       `json:"chars"`
+	Lines     int       `json:"lines"`
 	Status    string    `json:"status"`
 	CreatedAt time.Time `json:"createdAt"`
 }

@@ -34,6 +34,7 @@ export type Version = {
   summary: string;
   model: string;
   chars: number;
+  lines: number;
   status: string;
   createdAt: string;
 };

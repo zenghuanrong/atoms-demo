@@ -255,6 +255,7 @@ func (s *Service) validateNode(ctx context.Context, draft *model.Draft) (*model.
 		"versionId": version.ID,
 		"seq":       version.Seq,
 		"chars":     version.Chars,
+		"lines":     store.Lines(draft.HTML),
 	})
 	result := &model.Result{VersionID: version.ID, HTML: draft.HTML, Meta: draft.Meta}
 	emit(ctx, "artifact", map[string]any{

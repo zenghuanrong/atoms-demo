@@ -254,6 +254,14 @@ RETURNING seq, created_at`, id, projectID, jsonArg(plan), html, summary, modelNa
 	return &model.Version{ID: id, ProjectID: projectID, Seq: seq, Plan: plan, HTML: html, Summary: summary, Model: modelName, Chars: len(html), Status: "ready", CreatedAt: createdAt}, nil
 }
 
+// Lines 按「已完成的代码行」算：换行数 + 1，空内容算 0。
+func Lines(html string) int {
+	if strings.TrimSpace(html) == "" {
+		return 0
+	}
+	return strings.Count(html, "\n") + 1
+}
+
 func (s *Store) GetVersion(ctx context.Context, projectID, versionID string) (*model.Version, error) {
 	var v model.Version
 	var planRaw []byte
@@ -268,6 +276,7 @@ func (s *Store) GetVersion(ctx context.Context, projectID, versionID string) (*m
 	if err := json.Unmarshal(planRaw, &v.Plan); err != nil {
 		return nil, err
 	}
+	v.Lines = Lines(v.HTML)
 	return &v, nil
 }
 
@@ -285,6 +294,7 @@ func (s *Store) ListVersions(ctx context.Context, projectID string) ([]model.Ver
 			return nil, err
 		}
 		_ = json.Unmarshal(planRaw, &v.Plan)
+		v.Lines = Lines(v.HTML)
 		out = append(out, v)
 	}
 	return out, rows.Err()
