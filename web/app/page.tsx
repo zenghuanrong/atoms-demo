@@ -312,6 +312,8 @@ function DiffCard({
   hunks,
   mode,
   note,
+  rounds,
+  baseSeq,
   onApply,
   onDiscard,
   disabled,
@@ -319,6 +321,8 @@ function DiffCard({
   hunks: DiffHunk[];
   mode: string;
   note: string;
+  rounds: number;
+  baseSeq: number;
   onApply: () => void;
   onDiscard: () => void;
   disabled: boolean;
@@ -326,6 +330,7 @@ function DiffCard({
   const added = hunks.reduce((sum, hunk) => sum + hunk.lines.filter((line) => line.type === "+").length, 0);
   const removed = hunks.reduce((sum, hunk) => sum + hunk.lines.filter((line) => line.type === "-").length, 0);
   const shown = hunks.slice(0, 16);
+  const baseSeqNum = baseSeq > 0 ? baseSeq : 1;
   return (
     <div className="diff-card">
       <div className="plan-head">
@@ -334,6 +339,9 @@ function DiffCard({
         <span className="plan-hint">
           {mode === "patch" ? `补丁块 · ${hunks.length} 处` : `整体重写 · ${hunks.length} 处差异`}
         </span>
+      </div>
+      <div className="diff-note">
+        草稿 · 基于 v{baseSeqNum}，已追加 {Math.max(0, rounds - 1)} 次修改，应用后才生成 v{baseSeqNum + 1}
       </div>
       {note ? <div className="diff-note">{note}</div> : null}
       <div className="diff-body">
@@ -409,6 +417,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
   const [patchMode, setPatchMode] = useState("");
   const [patchNote, setPatchNote] = useState("");
   const [applyRunId, setApplyRunId] = useState("");
+  const [draftRounds, setDraftRounds] = useState(1);
   const [intentInfo, setIntentInfo] = useState<IntentInfo | null>(null);
   const [guide, setGuide] = useState<{ hint: string; examples: string[] } | null>(null);
   const [toolInfo, setToolInfo] = useState<ToolInfo | null>(null);
@@ -424,6 +433,8 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
   // 记录本会话首次观测到 generating/applying 的时刻；pending 接口未回时间戳，用它做 5 分钟中断判定。
   const runningSinceRef = useRef<number | null>(null);
   const lastRequirementRef = useRef<string>("");
+  // 放弃按钮防连点：重复挂载 / 双击 / 竞态回调都不允许发第二次 discard 请求。
+  const discardingRef = useRef(false);
 
   const busy = phase === "planning" || phase === "generating" || phase === "applying";
 
@@ -490,6 +501,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
     setPatchMode("");
     setPatchNote("");
     setApplyRunId("");
+    setDraftRounds(1);
     setIntentInfo(null);
     setGuide(null);
     setToolInfo(null);
@@ -562,12 +574,19 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
           setDiff(Array.isArray(run.hunks) ? run.hunks : []);
           setPatchMode(run.mode || "");
           setPatchNote(run.note || "");
+          setDraftRounds(typeof run.rounds === "number" && run.rounds > 0 ? run.rounds : 1);
           setRunId(run.runId);
           setApplyRunId(run.runId);
           if (run.previewHtml) setLivePreview(run.previewHtml);
           setPlan(null);
           restoreIntent(run.intent);
           restoreSteps(run.steps, true);
+          // 把原修改要求记回：放弃后可以直接重发 / 重试，不用重新描述；输入框为空时填进去。
+          if (run.requirement) {
+            lastRequirementRef.current = run.requirement;
+            setRequirement((previous) => previous.trim() || run.requirement);
+          }
+          setError("");
           stopTimer();
           setElapsedSec(0);
           lastEventAtRef.current = null;
@@ -578,8 +597,14 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
           if (run.plan) setPlan(run.plan);
           setRunId(run.runId);
           setDiff(null);
+          setDraftRounds(1);
           restoreIntent(run.intent);
           restoreSteps(run.steps, true);
+          if (run.requirement) {
+            lastRequirementRef.current = run.requirement;
+            setRequirement((previous) => previous.trim() || run.requirement);
+          }
+          setError("");
           stopTimer();
           setElapsedSec(0);
           lastEventAtRef.current = null;
@@ -837,6 +862,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
       setPatchMode(data.mode || "patch");
       setPatchNote(data.note || "");
       setDiff(Array.isArray(data.hunks) ? data.hunks : []);
+      setDraftRounds(typeof data.rounds === "number" && data.rounds > 0 ? data.rounds : 1);
       if (data.previewHtml) setPreviewLive(data.previewHtml);
       setSteps((previous) => previous.map((step) => ({ ...step, done: true })));
       setPhase("review");
@@ -849,11 +875,14 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
       setPatchMode("");
       setPatchNote("");
       setApplyRunId("");
+      setDraftRounds(1);
       stopTimer();
       setElapsedSec(0);
       const preview = data.previewHtml || (data.html ? injectPreview(data.html, projectId) : "");
       if (preview) setPreviewLive(preview);
       setSteps((previous) => previous.map((step) => ({ ...step, done: true })));
+      // 新版本落库后立刻刷新侧栏顺序：该项目跳到第一条；只刷列表，不动消息 / phase / pending 恢复态。
+      refreshProjects(false);
       return;
     }
     if (event === "error") {
@@ -869,8 +898,13 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
     }
     if (event === "done" && data.awaiting) {
       setPhase(data.stage === "diff" ? "review" : "confirm");
+      return;
     }
-  }, [setPreviewLive, stopTimer]);
+    if (event === "done" && data.ok && data.intent !== "tool_call") {
+      // 成功收尾（artifact 之外的兜底路径）：同样刷新侧栏顺序，不打断会话状态。
+      refreshProjects(false);
+    }
+  }, [setPreviewLive, stopTimer, refreshProjects]);
 
   const startGeneration = useCallback(
     async (override?: string) => {
@@ -902,6 +936,9 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
       setPhase("planning");
       let projectId = activeProjectId || workspace?.project.id || "";
       const isRevise = Boolean(projectId && workspace?.project.currentVersionId);
+      // 草稿续改：review 态已有待应用补丁，这条消息继续改同一条草稿，带上 runId 复用。
+      const continueDraft = phase === "review" && Boolean(applyRunId);
+      const draftRunId = applyRunId;
       try {
         const preview = await api<{ ok: boolean; intent: IntentInfo }>("/api/intent", {
           method: "POST",
@@ -951,10 +988,12 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
           await refreshProjects();
         }
         const endpoint = isRevise ? "revise" : "generate";
+        const requestBody: Record<string, string> = { requirement: text };
+        if (continueDraft) requestBody.runId = draftRunId;
         const response = await fetch(`/api/projects/${projectId}/${endpoint}`, {
           method: "POST",
           headers: { "Content-Type": "application/json", "X-Atoms-Session": getSessionId() },
-          body: JSON.stringify({ requirement: text }),
+          body: JSON.stringify(requestBody),
         });
         await streamSSE(response, (event, data) => handleStreamEvent(event, data, projectId));
         await loadWorkspace(projectId, true);
@@ -964,7 +1003,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
         if (projectId) loadWorkspace(projectId, true).catch(() => undefined);
       }
     },
-    [activeProjectId, workspace?.project.id, workspace?.project.currentVersionId, requirement, busy, loadWorkspace, refreshProjects, handleStreamEvent, setPreviewLive, addOptimisticMessage, stopTimer, startTimer],
+    [activeProjectId, workspace?.project.id, workspace?.project.currentVersionId, requirement, busy, phase, applyRunId, loadWorkspace, refreshProjects, handleStreamEvent, setPreviewLive, addOptimisticMessage, stopTimer, startTimer],
   );
 
   const confirmPlan = useCallback(async () => {
@@ -1053,16 +1092,20 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
 
 
   const discardPatch = useCallback(async () => {
-    if (!workspace || !applyRunId) return;
+    if (!workspace || !applyRunId || discardingRef.current) return;
+    discardingRef.current = true;
     try {
       await api(`/api/projects/${workspace.project.id}/discard`, {
         method: "POST",
         body: JSON.stringify({ runId: applyRunId }),
       });
+      // 保留用户已输入的修改要求：放回上次发送的原文，可以直接改完重发或重试，不把用户打回原点。
+      if (lastRequirementRef.current) setRequirement(lastRequirementRef.current);
       setDiff(null);
       setPatchMode("");
       setPatchNote("");
       setApplyRunId("");
+      setDraftRounds(1);
       setRunId("");
       setPreviewLive("");
       setSteps([]);
@@ -1075,6 +1118,8 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
       showToast("已放弃修改");
     } catch (reason: any) {
       setError(reason?.message || "放弃失败");
+    } finally {
+      discardingRef.current = false;
     }
   }, [workspace, applyRunId, loadWorkspace, showToast, setPreviewLive, stopTimer]);
 
@@ -1129,34 +1174,62 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
     }
   }, [workspace, selectedVersion, loadWorkspace, showToast]);
 
-  const newProject = useCallback(() => {
+  const newProject = useCallback(async () => {
+    // 清空跟单次会话 / 单次 run 绑定的临时态；不动服务端项目本身。
+    const clearTransient = () => {
+      setSelectedVersionId("");
+      setRequirement("");
+      setOptimisticMessages([]);
+      runningSinceRef.current = null;
+      stopTimer();
+      setElapsedSec(0);
+      setLinesReceived(0);
+      lastEventAtRef.current = null;
+      setPhase("idle");
+      setPlan(null);
+      setPlanDraft(null);
+      setRunId("");
+      setSteps([]);
+      setError("");
+      setPreviewLive("");
+      setPublishUrl("");
+      setTab("preview");
+      setDiff(null);
+      setPatchMode("");
+      setPatchNote("");
+      setApplyRunId("");
+      setDraftRounds(1);
+      setIntentInfo(null);
+      setGuide(null);
+      setToolInfo(null);
+    };
+
+    // 空壳判定：当前项目没有版本、也没有服务端消息（本地乐观消息不算已落库内容）。
+    const isEmptyShell =
+      workspace != null &&
+      workspace.versions.length === 0 &&
+      (workspace.messages || []).length === 0;
+
+    if (isEmptyShell) {
+      // 复用这条空项目：只清视图，不新建，避免侧栏堆一堆重复空壳。
+      clearTransient();
+      return;
+    }
+
+    clearTransient();
     setWorkspace(null);
     setActiveProjectId("");
-    setSelectedVersionId("");
-    setRequirement("");
-    setOptimisticMessages([]);
-    runningSinceRef.current = null;
-    stopTimer();
-    setElapsedSec(0);
-    setLinesReceived(0);
-    lastEventAtRef.current = null;
-    setPhase("idle");
-    setPlan(null);
-    setPlanDraft(null);
-    setRunId("");
-    setSteps([]);
-    setError("");
-    setPreviewLive("");
-    setPublishUrl("");
-    setTab("preview");
-    setDiff(null);
-    setPatchMode("");
-    setPatchNote("");
-    setApplyRunId("");
-    setIntentInfo(null);
-    setGuide(null);
-    setToolInfo(null);
-  }, [setPreviewLive, stopTimer]);
+    try {
+      const created = await api<{ ok: boolean; project: Project }>("/api/projects", {
+        method: "POST",
+        body: JSON.stringify({ title: "新对话" }),
+      });
+      await loadWorkspace(created.project.id);
+      await refreshProjects(false);
+    } catch (reason: any) {
+      setError(reason?.message || "新建对话失败");
+    }
+  }, [workspace, loadWorkspace, refreshProjects, stopTimer]);
 
   // 删除对话：先软删除进回收站；后端在项目正在生成时会回 409 + 中文 message，这里原样弹成提示，不静默吞掉。
   const deleteProject = useCallback(
@@ -1632,6 +1705,8 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
                   hunks={diff}
                   mode={patchMode}
                   note={patchNote}
+                  rounds={draftRounds}
+                  baseSeq={currentVersion?.seq ?? 0}
                   onApply={applyPatch}
                   onDiscard={discardPatch}
                   disabled={busy}

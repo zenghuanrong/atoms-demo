@@ -101,10 +101,15 @@ func (s *PatchService) patchNode(ctx context.Context, requirement string) (strin
 	}
 	prevHTML := previous.HTML
 
+	// 草稿续改：模型补丁的基准是上一轮草稿 candidate（在草稿上继续改）；
+	// 而展示用的 diff 始终相对已应用版本 prevHTML（草稿 vs 线上版本的完整差异）。
+	existingCandidate, _, _, _, _ := s.Store.GetRunCandidate(ctx, rid)
+	baseHTML := draftBaseHTML(run.Status, existingCandidate, prevHTML)
+
 	s.recordStep(ctx, "apply", "正在定位要改的代码", 0, 0)
 	candidate, strategy, note := "", "patch", ""
 	if s.LLM.CanPatch() {
-		out, perr := s.tryPatch(ctx, requirement, *plan, prevHTML)
+		out, perr := s.tryPatch(ctx, requirement, *plan, baseHTML)
 		if perr != nil {
 			note = "补丁没能落到原文（" + perr.Error() + "），已改用整份重写"
 		} else if check := validate.Validate(out, *plan); !check.OK {
@@ -119,7 +124,7 @@ func (s *PatchService) patchNode(ctx context.Context, requirement string) (strin
 	if candidate == "" {
 		strategy = "rewrite"
 		s.recordStep(ctx, "review", "改为整体重写（保留校验）", 0, 0)
-		raw, _, gerr := s.LLM.Generate(ctx, requirement, *plan, prevHTML, func(chars, lines int) {
+		raw, _, gerr := s.LLM.Generate(ctx, requirement, *plan, baseHTML, func(chars, lines int) {
 			s.recordWriting(ctx, chars, lines)
 		})
 		if gerr != nil {
@@ -241,4 +246,13 @@ func (s *PatchService) Resume(ctx context.Context, runIDValue string, emitFn Emi
 	ctx = WithRun(ctx, runIDValue, emitFn)
 	_, err := s.run.Invoke(compose.Resume(ctx), requirement, compose.WithCheckPointID(runIDValue))
 	return err
+}
+
+// draftBaseHTML 决定续改时模型补丁的基准 HTML：待应用草稿且已有候选时在上一轮草稿上继续改；
+// 否则基准是已应用版本。展示 diff 始终相对已应用版本 prevHTML，不受这里影响。
+func draftBaseHTML(status, existing, prevHTML string) string {
+	if status == "awaiting_apply" && strings.TrimSpace(existing) != "" {
+		return existing
+	}
+	return prevHTML
 }

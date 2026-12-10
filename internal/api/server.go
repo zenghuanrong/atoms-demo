@@ -155,6 +155,21 @@ func workerCtx(r *http.Request, budget time.Duration) (context.Context, context.
 	return context.WithTimeout(context.WithoutCancel(r.Context()), budget)
 }
 
+// reusableDraft 判断 run 是否属于当前项目且处于待应用草稿态，可被续改复用；
+// 进行中 / 已完成 / 已放弃的 run 都不能被当成草稿复用。
+func reusableDraft(run *model.Run, projectID string) bool {
+	return run != nil && run.ProjectID == projectID && run.Status == "awaiting_apply"
+}
+
+// accumulateRequirement 在草稿续改时累积完整意图链：prev 为空时直接用 addition，
+// 否则保留首轮要求，新一轮以「追加修改：」追加。
+func accumulateRequirement(prev, addition string) string {
+	if strings.TrimSpace(prev) == "" {
+		return addition
+	}
+	return strings.TrimSpace(prev) + "\n追加修改：" + addition
+}
+
 func session(r *http.Request) string {
 	v := r.Header.Get("X-Atoms-Session")
 	if v == "" {
@@ -414,6 +429,7 @@ func (s *Server) revise(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		Requirement string `json:"requirement"`
+		RunID       string `json:"runId"`
 	}
 	if err := decode(r, &body); err != nil {
 		fail(w, 400, "请求体不是合法 JSON")
@@ -450,6 +466,21 @@ func (s *Server) revise(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 草稿复用：显式传 runId 指向待应用草稿，或项目里已有 awaiting_apply 草稿时自动续上。
+	// 复用不新建 run、不换版本；补丁在上一轮草稿 candidate 上继续改，diff 仍相对线上版本。
+	var draftRun *model.Run
+	if body.RunID != "" {
+		if candidate, gerr := s.Store.GetRun(r.Context(), body.RunID); gerr == nil && reusableDraft(candidate, p.ID) {
+			draftRun = candidate
+		}
+	}
+	if draftRun == nil {
+		if latest, lerr := s.Store.LatestPendingRun(r.Context(), p.ID); lerr == nil && reusableDraft(latest, p.ID) {
+			draftRun = latest
+		}
+	}
+	reusedDraft := draftRun != nil
+
 	sseHeaders(w)
 	stream := newSSEStream(w)
 	stopHeartbeat := make(chan struct{})
@@ -473,27 +504,39 @@ func (s *Server) revise(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.end(p.ID)
 
-	plan := prev.Plan
-	plan.Summary = truncateRunes(req, 80)
-	if plan.Skill == "" {
-		plan.Skill = in.Skill
-	}
-	run, err := s.Store.CreateRunMode(r.Context(), p.ID, req, "patch")
-	if err != nil {
-		fail(w, 500, err.Error())
-		return
+	var run *model.Run
+	requirementChain := req
+	if reusedDraft {
+		// 复用草稿：累积完整意图链，保留首轮要求，新一轮以「追加修改：」追加。
+		run = draftRun
+		requirementChain = accumulateRequirement(run.Requirement, req)
+		_ = s.Store.SetRunRequirement(r.Context(), run.ID, requirementChain)
+		_ = s.Store.SetRunIntent(r.Context(), run.ID, in, in.Skill)
+		_ = s.Store.AppendRunStep(r.Context(), run.ID, "apply", "继续修改草稿："+in.Label, 0, 0)
+		_, _ = s.Store.AppendMessage(r.Context(), p.ID, "user", "text", map[string]any{"text": req})
+	} else {
+		plan := prev.Plan
+		plan.Summary = truncateRunes(req, 80)
+		if plan.Skill == "" {
+			plan.Skill = in.Skill
+		}
+		run, err = s.Store.CreateRunMode(r.Context(), p.ID, req, "patch")
+		if err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
+		_ = s.Store.SetRunPlan(r.Context(), run.ID, plan, "patching")
+		_ = s.Store.SetRunIntent(r.Context(), run.ID, in, in.Skill)
+		_ = s.Store.AppendRunStep(r.Context(), run.ID, "apply", "已识别修改意图："+in.Label, 0, 0)
+		_, _ = s.Store.AppendMessage(r.Context(), p.ID, "user", "text", map[string]any{"text": req})
 	}
 	defer s.finalizeRun(run.ID)
 	defer s.keepRunAlive(run.ID)()
-	_ = s.Store.SetRunPlan(r.Context(), run.ID, plan, "patching")
-	_ = s.Store.SetRunIntent(r.Context(), run.ID, in, in.Skill)
-	_ = s.Store.AppendRunStep(r.Context(), run.ID, "apply", "已识别修改意图："+in.Label, 0, 0)
-	_, _ = s.Store.AppendMessage(r.Context(), p.ID, "user", "text", map[string]any{"text": req})
 
 	// 补丁链路要和生成一样扛住客户端断开：刷新页面不该把正在跑的修改杀掉。
 	worker, cancel := workerCtx(r, 20*time.Minute)
 	defer cancel()
-	err = s.PatchGraph.Invoke(worker, run.ID, stream.emit, req)
+	err = s.PatchGraph.Invoke(worker, run.ID, stream.emit, requirementChain)
 	if info, interrupted := compose.ExtractInterruptInfo(err); interrupted {
 		id := ""
 		if len(info.InterruptContexts) > 0 {
@@ -533,8 +576,11 @@ func emitRunDiff(ctx context.Context, st *store.Store, runIDValue, interruptID s
 		}
 	}
 	projectID := ""
+	rounds := 1
 	if run, err := st.GetRun(ctx, runIDValue); err == nil && run != nil {
 		projectID = run.ProjectID
+		// 草稿轮次：首轮 1，每追加一轮「追加修改：」加 1。
+		rounds = strings.Count(run.Requirement, "追加修改：") + 1
 	}
 	payload := map[string]any{
 		"runId":     runIDValue,
@@ -543,6 +589,7 @@ func emitRunDiff(ctx context.Context, st *store.Store, runIDValue, interruptID s
 		"hunks":     hunks,
 		"chars":     len(html),
 		"interrupt": interruptID,
+		"rounds":    rounds,
 	}
 	if html != "" && projectID != "" {
 		payload["previewHtml"] = shim.Preview(html, projectID)
@@ -576,16 +623,18 @@ func (s *Server) pending(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	payload := map[string]any{
-		"runId":    run.ID,
-		"status":   run.Status,
-		"mode":     run.Mode,
-		"strategy": "",
-		"note":     "",
-		"plan":     run.Plan,
-		"hunks":    []any{},
-		"intent":   run.Intent,
-		"steps":    run.Steps,
-		"error":    run.Error,
+		"runId":       run.ID,
+		"status":      run.Status,
+		"mode":        run.Mode,
+		"strategy":    "",
+		"note":        "",
+		"plan":        run.Plan,
+		"hunks":       []any{},
+		"intent":      run.Intent,
+		"steps":       run.Steps,
+		"error":       run.Error,
+		"requirement": run.Requirement,
+		"rounds":      1,
 	}
 	if run.Status == "awaiting_apply" {
 		html, strategy, note, diffRaw, gerr := s.Store.GetRunCandidate(r.Context(), run.ID)
@@ -595,6 +644,7 @@ func (s *Server) pending(w http.ResponseWriter, r *http.Request) {
 		}
 		payload["strategy"] = strategy
 		payload["note"] = note
+		payload["rounds"] = strings.Count(run.Requirement, "追加修改：") + 1
 		delete(payload, "mode")
 		payload["mode"] = strategy
 		if len(diffRaw) > 0 {
@@ -628,9 +678,19 @@ func (s *Server) discard(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "该任务已完成，无需放弃")
 		return
 	}
-	_ = s.Store.SetRunStatus(r.Context(), run.ID, "discarded", "")
-	_ = s.Store.Delete(r.Context(), run.ID)
-	_, _ = s.Store.AppendMessage(r.Context(), p.ID, "assistant", "text", map[string]any{"text": "已放弃这次修改，版本没有变化。"})
+	// 只有真正待确认的方案 / 待应用的补丁才允许放弃；进行中、已完成、已放弃的 run 一律拒绝，
+	// 避免误触、重复请求或竞态把正在跑的任务清掉。
+	if run.Status != "awaiting_apply" && run.Status != "awaiting_confirm" {
+		fail(w, 409, "当前状态不允许放弃这个修改")
+		return
+	}
+	// 收尾写库走独立 ctx：客户端一刷新 / 断连 r.Context() 就取消，
+	// 用它写库会把「已放弃」状态和消息一起丢掉，run 永久挂在待确认态。
+	s.withStoreCtx(r, func(ctx context.Context) {
+		_ = s.Store.SetRunStatus(ctx, run.ID, "discarded", "")
+		_ = s.Store.Delete(ctx, run.ID)
+		_, _ = s.Store.AppendMessage(ctx, p.ID, "assistant", "text", map[string]any{"text": "已放弃这次修改，版本没有变化。"})
+	})
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 

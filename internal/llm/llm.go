@@ -44,6 +44,13 @@ const systemPrompt = `你是 Atoms 的代码生成器。用户描述需求，你
 
 时间基准必须统一：用 requestAnimationFrame 做循环时，回调参数 timestamp 是 performance.now() 基准，deltaTime 只能和上一次的 performance.now() 相减；绝对不要拿 Date.now() 去减 timestamp（会得到巨大的负数，表现为方块不会自动下落、倒计时不动、动画卡住）。需要展示当前真实时间就用 window.atoms.tools.call("now")。
 
+画板 / Canvas 类应用的运行时契约，违反任何一条都算失败：
+1. 画布尺寸必须在布局完成后再初始化：在 requestAnimationFrame 或 ResizeObserver 回调里读取尺寸，禁止脚本一开始就同步读 getBoundingClientRect 定尺寸；
+2. 读到的宽高为 0 或异常时必须重试 / 重算，不能拿 0 尺寸建画布；
+3. 统一用 pointerdown / pointermove / pointerup 事件，坐标先用 getBoundingClientRect() 把 clientX / clientY 换算成画布内坐标，不要直接用 clientX / clientY；
+4. 画布尺寸变化时用 ctx.setTransform(1,0,0,1,0,0) 重置变换，禁止在 resize 回调里反复 ctx.scale 导致坐标系累积放大；
+5. 每次重绘前先从 history 记录或底图恢复画布，再画当前路径，禁止只往上叠加当前路径，否则线条会糊成一团。
+
 代码要求：原生 JS + DOM API，不用框架；用 IIFE 或命名空间把逻辑分成几块（如 state / render / events / storage），避免一个巨型函数；初始化时从 atomData.list 读取数据并渲染；所有写操作后重新渲染；表单提交后清空并关闭弹层；错误用页面内的提示条展示，不要 alert。`
 
 const patchSystemPrompt = `你是 Atoms 的增量代码修改器。用户给出一个已经跑通的单文件 HTML 应用和一句修改要求，你要输出最小改动补丁。
@@ -57,6 +64,7 @@ const patchSystemPrompt = `你是 Atoms 的增量代码修改器。用户给出�
 
 硬性规则，违反任何一条都算失败：
 0. 先定位根因再改：用户说「方块不会自动下落」「倒计时不动」「点了没反应」这类现象时，必须找到真正导致它不动的代码（常见是 requestAnimationFrame 的 timestamp 与 Date.now() 混用、定时器没启动、状态变量没更新），改那段逻辑；只改注释、文案、样式或无关变量视为没修好。
+0.1 当用户反馈「画不出来 / 没反应 / 点不动」等运行时功能失效（尤其是画板、触摸、拖拽类交互），必须先定位初始化时机、坐标换算和事件绑定三处：画布是否在布局完成后才初始化、pointer 事件是否绑到正确元素、坐标是否经 getBoundingClientRect 换算；只改样式、只加注释、只换文案一律视为没修好。
 1. SEARCH 必须是原文里逐字存在的连续完整行，不能改写缩进、不能补空格、不能加省略号、不能只写片段行的半句；SEARCH 必须在原文里唯一出现，否则请多复制上下几行让它唯一。
 2. 只输出需要改动的块，未改动的代码一个字都不要复述。通常一个需求 1~4 个块就够。
 3. 新增内容：如果只是追加，SEARCH 写插入点前后的一两行原文，REPLACE 写原文再加新行；纯追加到 body 末尾允许 SEARCH 为空。

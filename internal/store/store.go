@@ -446,6 +446,13 @@ func (s *Store) SetRunPlan(ctx context.Context, id string, plan model.Plan, stat
 	return err
 }
 
+// SetRunRequirement 覆盖式更新 run 的完整要求链。草稿续改时由调用方先累积好
+// 「首轮要求 + 追加修改：…」再写入，保留完整意图链给补丁模型。
+func (s *Store) SetRunRequirement(ctx context.Context, id, requirement string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE runs SET requirement=$2, updated_at=now() WHERE id=$1`, id, requirement)
+	return err
+}
+
 func (s *Store) SetRunInterrupt(ctx context.Context, id, interruptID string) error {
 	_, err := s.pool.Exec(ctx, `UPDATE runs SET interrupt_id=$2, status='awaiting_confirm', updated_at=now() WHERE id=$1`, id, interruptID)
 	return err
