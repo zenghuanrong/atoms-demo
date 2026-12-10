@@ -41,7 +41,7 @@ export async function api<T = any>(path: string, init: RequestInit = {}): Promis
   const response = await fetch(path, { ...init, headers });
   const payload = await response.json().catch(() => null);
   if (!response.ok || !payload?.ok) {
-    throw new Error(payload?.error || `请求失败：${response.status}`);
+    throw new Error(payload?.error || payload?.message || `请求失败：${response.status}`);
   }
   return payload as T;
 }
@@ -51,7 +51,7 @@ export type SSEHandler = (event: string, data: any) => void;
 export async function streamSSE(response: Response, handler: SSEHandler): Promise<void> {
   if (!response.ok || !response.body) {
     const payload = await response.json().catch(() => null);
-    throw new Error(payload?.error || `请求失败：${response.status}`);
+    throw new Error(payload?.error || payload?.message || `请求失败：${response.status}`);
   }
   const reader = response.body.getReader();
   const decoder = new TextDecoder();

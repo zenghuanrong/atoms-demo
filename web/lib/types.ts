@@ -7,6 +7,7 @@ export type Plan = {
   views: string[];
   design: string;
   kind: "data" | "interactive" | string;
+  extra?: string;
 };
 
 export type Project = {
@@ -18,6 +19,9 @@ export type Project = {
   createdAt: string;
   updatedAt: string;
   versionCount: number;
+  // 回收站字段：仅 GET /api/projects?trash=1 返回。
+  deletedAt?: string;
+  daysLeft?: number;
 };
 
 export type Version = {
