@@ -319,7 +319,7 @@ func (c *Client) callArk(ctx context.Context, requirement string, plan model.Pla
 	body := map[string]any{
 		"model":       c.Model,
 		"temperature": 0.2,
-		"max_tokens":  8000,
+		"max_tokens":  24000,
 		"stream":      false,
 		"messages": []map[string]string{
 			{"role": "system", "content": systemPrompt},
@@ -338,7 +338,9 @@ func (c *Client) callChat(ctx context.Context, body map[string]any) (string, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.APIKey)
-	client := &http.Client{Timeout: 150 * time.Second}
+	// 120KB 契约下模型输出可能上万 token，150s 不够用；给到 320s，
+	// 仍小于 worker 的 6 分钟预算，留出校验与落库时间。
+	client := &http.Client{Timeout: 320 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("模型接口请求失败：%w", err)

@@ -3,12 +3,14 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,12 +34,29 @@ type Server struct {
 	WebRoot       string
 	PublicBaseURL string
 
-	mu   sync.Mutex
-	busy bool
+	mu       sync.Mutex
+	projects map[string]bool // 正在跑任务的项目，保证同一项目串行
+	sem      chan struct{}   // 全局并发上限，防止一次打爆内存与模型配额
 }
 
+var (
+	errProjectBusy = errors.New("这个项目已经有任务在跑了，等它结束再发，或者刷新页面看进度")
+	errServerBusy  = errors.New("服务器当前并发生成已满，稍等一下再试")
+)
+
 func New(st *store.Store, g *graph.Service, pg *graph.PatchService, client *llm.Client, webRoot, publicBaseURL string) *Server {
-	return &Server{Store: st, Graph: g, PatchGraph: pg, LLM: client, WebRoot: webRoot, PublicBaseURL: strings.TrimRight(publicBaseURL, "/")}
+	limit := 2
+	if raw := strings.TrimSpace(os.Getenv("MAX_CONCURRENT_GENERATIONS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 8 {
+			limit = n
+		}
+	}
+	return &Server{
+		Store: st, Graph: g, PatchGraph: pg, LLM: client,
+		WebRoot: webRoot, PublicBaseURL: strings.TrimRight(publicBaseURL, "/"),
+		projects: map[string]bool{},
+		sem:      make(chan struct{}, limit),
+	}
 }
 
 func (s *Server) Routes() http.Handler {
@@ -71,20 +90,34 @@ func (s *Server) Routes() http.Handler {
 	return r
 }
 
-func (s *Server) begin() bool {
+// begin 取两层锁：全局并发信号量 + 单项目互斥。
+// 不同项目可以并行，同一项目仍然串行，避免版本互相覆盖。
+func (s *Server) begin(projectID string) error {
+	// 先判项目重复，再抢全局名额：同项目重复点击应该得到"项目忙"，
+	// 而不是含糊的"服务器并发满"。
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.busy {
-		return false
+	if s.projects[projectID] {
+		s.mu.Unlock()
+		return errProjectBusy
 	}
-	s.busy = true
-	return true
+	s.projects[projectID] = true
+	s.mu.Unlock()
+	select {
+	case s.sem <- struct{}{}:
+		return nil
+	default:
+		s.mu.Lock()
+		delete(s.projects, projectID)
+		s.mu.Unlock()
+		return errServerBusy
+	}
 }
 
-func (s *Server) end() {
+func (s *Server) end(projectID string) {
 	s.mu.Lock()
-	s.busy = false
+	delete(s.projects, projectID)
 	s.mu.Unlock()
+	<-s.sem
 }
 
 // workerCtx 把任务从请求生命周期上摘下来：用户刷新或断网不该把生成掐死。
@@ -288,12 +321,12 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if !s.begin() {
-		stream.emit("error", map[string]any{"message": "当前已有生成任务，请稍后再试"})
+	if err := s.begin(p.ID); err != nil {
+		stream.emit("error", map[string]any{"message": err.Error()})
 		stream.emit("done", map[string]any{"ok": false})
 		return
 	}
-	defer s.end()
+	defer s.end(p.ID)
 
 	run, err := s.Store.CreateRun(r.Context(), p.ID, req)
 	if err != nil {
@@ -389,12 +422,12 @@ func (s *Server) revise(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if !s.begin() {
-		stream.emit("error", map[string]any{"message": "当前已有任务在跑，请稍后再试"})
+	if err := s.begin(p.ID); err != nil {
+		stream.emit("error", map[string]any{"message": err.Error()})
 		stream.emit("done", map[string]any{"ok": false})
 		return
 	}
-	defer s.end()
+	defer s.end(p.ID)
 
 	plan := prev.Plan
 	plan.Summary = truncateRunes(req, 80)
@@ -572,11 +605,11 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 		s.resumePatch(w, r, p, run)
 		return
 	}
-	if !s.begin() {
-		fail(w, 429, "当前已有生成任务，请稍后再试")
+	if err := s.begin(p.ID); err != nil {
+		fail(w, 429, err.Error())
 		return
 	}
-	defer s.end()
+	defer s.end(p.ID)
 
 	plan := run.Plan
 	if body.Plan != nil {
@@ -628,11 +661,11 @@ func (s *Server) resumePatch(w http.ResponseWriter, r *http.Request, p *model.Pr
 		fail(w, 409, "该修改不在待确认状态")
 		return
 	}
-	if !s.begin() {
-		fail(w, 429, "当前已有生成任务，请稍后再试")
+	if err := s.begin(p.ID); err != nil {
+		fail(w, 429, err.Error())
 		return
 	}
-	defer s.end()
+	defer s.end(p.ID)
 
 	_ = s.Store.SetRunStatus(r.Context(), run.ID, "applying", "")
 	sseHeaders(w)
