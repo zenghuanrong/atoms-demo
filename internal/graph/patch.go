@@ -39,6 +39,15 @@ func (s *PatchService) recordStep(ctx context.Context, stage, label string, char
 	emit(ctx, "step", payload)
 }
 
+// recordWriting 修改期的行数进度：和生成期同样只占一行，数字原地跳动。
+func (s *PatchService) recordWriting(ctx context.Context, chars, lines int) {
+	label := fmt.Sprintf("正在改代码 · 已生成 %d 行", lines)
+	if rid := runID(ctx); rid != "" {
+		_ = s.Store.UpsertRunStep(ctx, rid, "writing", label, chars, lines)
+	}
+	emit(ctx, "step", map[string]any{"stage": "writing", "label": label, "lines": lines, "chars": chars})
+}
+
 func NewPatch(ctx context.Context, st *store.Store, client *llm.Client) (*PatchService, error) {
 	s := &PatchService{Store: st, LLM: client}
 	g := compose.NewGraph[string, *model.Result]()
@@ -110,7 +119,9 @@ func (s *PatchService) patchNode(ctx context.Context, requirement string) (strin
 	if candidate == "" {
 		strategy = "rewrite"
 		s.recordStep(ctx, "review", "改为整体重写（保留校验）", 0, 0)
-		raw, _, gerr := s.LLM.Generate(ctx, requirement, *plan, prevHTML, nil)
+		raw, _, gerr := s.LLM.Generate(ctx, requirement, *plan, prevHTML, func(chars, lines int) {
+			s.recordWriting(ctx, chars, lines)
+		})
 		if gerr != nil {
 			return "", gerr
 		}
@@ -146,7 +157,9 @@ func (s *PatchService) patchNode(ctx context.Context, requirement string) (strin
 }
 
 func (s *PatchService) tryPatch(ctx context.Context, requirement string, plan model.Plan, prevHTML string) (string, error) {
-	raw, meta, err := s.LLM.Patch(ctx, requirement, plan, prevHTML)
+	raw, meta, err := s.LLM.Patch(ctx, requirement, plan, prevHTML, func(chars, lines int) {
+		s.recordWriting(ctx, chars, lines)
+	})
 	if err != nil {
 		return "", err
 	}

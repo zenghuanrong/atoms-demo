@@ -411,6 +411,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
   const conversationRef = useRef<HTMLDivElement | null>(null);
   // 记录本会话首次观测到 generating/applying 的时刻；pending 接口未回时间戳，用它做 5 分钟中断判定。
   const runningSinceRef = useRef<number | null>(null);
+  const lastRequirementRef = useRef<string>("");
 
   const busy = phase === "planning" || phase === "generating" || phase === "applying";
 
@@ -575,7 +576,10 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
         case "error":
         case "failed":
           // 失败/中断：错误气泡 + 重试入口；步骤/意图按 pending 原样还原，读不出就留空。
+          // resetRunState 会清掉 runId/plan，重试就没了抓手，所以清完要按 run 写回去。
           resetRunState();
+          if (run.runId) setRunId(run.runId);
+          if (run.plan) setPlan(run.plan);
           restoreIntent(run.intent);
           restoreSteps(run.steps, true);
           setPhase("error");
@@ -852,6 +856,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
     async (override?: string) => {
       const text = (override ?? requirement).trim();
       if (!text || busy) return;
+      lastRequirementRef.current = text;
       // 发送瞬间：清空输入框，同时把用户消息作为乐观项立刻渲染到会话区；
       // 原文保留在 text 里继续用于后续请求，不会丢。
       setRequirement("");
@@ -1011,11 +1016,19 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
         );
         await loadWorkspace(workspace.project.id, true);
       } catch (reason: any) {
-        setError(reason?.message || "生成失败");
+        const message = reason?.message || "生成失败";
+        // run 里没有方案（中断在方案之前）时 resume 会 400，别让重试变成死路：
+        // 直接按原需求重跑一遍。
+        if (message.includes("缺少方案") || message.includes("生成任务不存在")) {
+          setPhase("idle");
+          await startGeneration();
+          return;
+        }
+        setError(message);
         setPhase("error");
       }
     },
-    [workspace, busy, loadWorkspace, handleStreamEvent, stopTimer, startTimer],
+    [workspace, busy, loadWorkspace, handleStreamEvent, stopTimer, startTimer, startGeneration],
   );
 
 
@@ -1606,10 +1619,12 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
                       type="button"
                       onClick={() => {
                         setError("");
+                        // 重试必须落在一个真会发请求的分支上：以前 plan 在、runId 在但
+                        // confirmPlan 的守卫不满足时会静默 return，点了像没反应。
                         if (diff && applyRunId) applyPatch();
-                        else if (plan && runId) confirmPlan();
                         else if (applyRunId || runId) resumeRun(applyRunId || runId);
-                        else startGeneration();
+                        else if (plan && runId) confirmPlan();
+                        else startGeneration(lastRequirementRef.current);
                       }}
                       disabled={busy}
                     >

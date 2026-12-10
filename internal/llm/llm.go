@@ -114,7 +114,7 @@ func (c *Client) CanPatch() bool {
 }
 
 // Patch 让模型只输出 SEARCH/REPLACE 补丁块，返回原始补丁文本。
-func (c *Client) Patch(ctx context.Context, requirement string, plan model.Plan, previousHTML string) (string, model.Meta, error) {
+func (c *Client) Patch(ctx context.Context, requirement string, plan model.Plan, previousHTML string, onProgress func(int, int)) (string, model.Meta, error) {
 	if !c.CanPatch() {
 		return "", model.Meta{}, ErrPatchUnsupported
 	}
@@ -123,17 +123,18 @@ func (c *Client) Patch(ctx context.Context, requirement string, plan model.Plan,
 		"\n\n修改要求：" + requirement +
 		"\n\n应用方案（仅供参考，不要整份重写）：\n" + planText(plan) +
 		"\n\n请只输出 SEARCH/REPLACE 补丁块。"
+	// 补丁也走流式：改一版同样要几十秒，没有进度用户会以为卡死。
 	body := map[string]any{
 		"model":       c.Model,
 		"temperature": 0,
 		"max_tokens":  6000,
-		"stream":      false,
+		"stream":      true,
 		"messages": []map[string]string{
 			{"role": "system", "content": patchSystemPrompt},
 			{"role": "user", "content": user},
 		},
 	}
-	content, err := c.callChat(ctx, body)
+	content, err := c.streamChat(ctx, body, onProgress)
 	if err != nil {
 		return "", model.Meta{}, err
 	}
