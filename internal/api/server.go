@@ -344,7 +344,7 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request) {
 	_, _ = s.Store.AppendMessage(r.Context(), p.ID, "user", "text", map[string]any{"text": req})
 	emitter := stream.emit
 
-	worker, cancel := workerCtx(r, 12*time.Minute)
+	worker, cancel := workerCtx(r, 20*time.Minute)
 	defer cancel()
 	err = s.Graph.Invoke(worker, run.ID, emitter, req)
 	if info, interrupted := compose.ExtractInterruptInfo(err); interrupted {
@@ -638,7 +638,7 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 	defer close(stopHeartbeat)
 	go stream.heartbeat(stopHeartbeat)
 	emitter := stream.emit
-	worker, cancel := workerCtx(r, 12*time.Minute)
+	worker, cancel := workerCtx(r, 20*time.Minute)
 	defer cancel()
 	err = s.Graph.Resume(worker, run.ID, emitter, run.Requirement)
 	if err != nil {

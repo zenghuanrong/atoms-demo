@@ -96,6 +96,13 @@ type arkResponse struct {
 	} `json:"choices"`
 }
 
+const continuePrompt = `你负责续写一个被截断的单文件 HTML 应用。规则：
+1. 只输出剩余的代码，从用户给出的片段之后继续，直到 </html> 结束。
+2. 不要重复已有代码，不要重新输出 <!DOCTYPE、<html>、<head> 的开头部分。
+3. 不要输出解释、不要输出多余的空行，直接给代码。
+4. 保持原有代码风格、命名和变量（同一套 state、同一批 DOM id），不要引入新的全局变量名。
+5. 零外链，样式与脚本继续内联。`
+
 func (c *Client) ModelName() string {
 	if c.Model != "" {
 		return c.Model
@@ -328,6 +335,35 @@ func (c *Client) callArk(ctx context.Context, requirement string, plan model.Pla
 	}
 	// 流式：24000 token 的产物要跑好几分钟，非流式会整段卡在等响应头直到超时。
 	return c.streamChat(ctx, body)
+}
+
+// Continue 只让模型产出「剩余的那一段」：产物被 max_tokens 截断时，
+// 整份重写等于再付一次完整生成的代价，续写能把修复成本压到几十分之一。
+func (c *Client) Continue(ctx context.Context, plan model.Plan, tail, problems string) (string, model.Meta, error) {
+	started := time.Now()
+	if c.GatewayURL != "" || c.BaseURL == "" || c.APIKey == "" || c.Model == "" {
+		return "", model.Meta{}, fmt.Errorf("模型配置不支持续写")
+	}
+	user := "下面是一个单文件 HTML 应用的最后一段代码，它的输出在这里被长度上限截断了（后面还有内容，但缺少 </html> 收尾）。\n" +
+		"请只输出「从断点继续到文档结束」的剩余代码：不要重复已给出的任何一行，不要重新写 <!DOCTYPE 或 <html 开头，不要输出解释文字。\n\n" +
+		"已确认方案：\n" + planText(plan) + "\n\n" +
+		"同时注意这些校验问题：\n- " + problems + "\n\n" +
+		"已有代码的结尾片段（从这之后接续）：\n" + tail
+	body := map[string]any{
+		"model":       c.Model,
+		"temperature": 0.2,
+		"max_tokens":  16000,
+		"stream":      true,
+		"messages": []map[string]string{
+			{"role": "system", "content": continuePrompt},
+			{"role": "user", "content": user},
+		},
+	}
+	out, err := c.streamChat(ctx, body)
+	if err != nil {
+		return "", model.Meta{}, err
+	}
+	return out, model.Meta{Chars: len(out), MS: time.Since(started).Milliseconds(), Model: c.ModelName()}, nil
 }
 
 // streamChat 走 OpenAI 兼容的 SSE 流，边收边拼正文。

@@ -3,6 +3,7 @@ package graph
 import (
 	"context"
 	"fmt"
+	"log"
 	"strings"
 
 	"github.com/cloudwego/eino/compose"
@@ -134,7 +135,9 @@ func (s *Service) generateNode(ctx context.Context, plan *model.Plan) (*model.Dr
 		}
 	}
 	emit(ctx, "step", map[string]any{"stage": "generate", "label": "正在写代码"})
-	raw, meta, err := s.LLM.Generate(ctx, run.Requirement, *plan, previousHTML)
+	gctx, cancelGen := context.WithTimeout(ctx, callBudget)
+	raw, meta, err := s.LLM.Generate(gctx, run.Requirement, *plan, previousHTML)
+	cancelGen()
 	if err != nil {
 		return nil, err
 	}
@@ -150,12 +153,33 @@ func (s *Service) generateNode(ctx context.Context, plan *model.Plan) (*model.Dr
 	check := validate.Validate(html, *plan)
 
 	for attempts := 1; attempts <= 2 && !check.OK; attempts++ {
+		log.Printf("生成校验未通过（第 %d 轮）：%s", attempts, strings.Join(check.Errors, "；"))
 		emit(ctx, "step", map[string]any{
 			"stage": "repair",
 			"label": fmt.Sprintf("校验未通过，正在修复（第 %d 轮）", attempts),
 		})
+		// 产物被截断（没有 </html>）时不要整份重写：重写等于再花一次完整生成的时间，
+		// 预算根本不够。改成让模型从断点续写，把成本压到剩余的那一小段。
+		if !completeHTML(html) {
+			cctx, cancelCont := context.WithTimeout(ctx, callBudget)
+			cont, cmeta, cerr := s.LLM.Continue(cctx, *plan, tailOf(html, 6000), strings.Join(check.Errors, "；"))
+			cancelCont()
+			if cerr == nil {
+				if merged, ok := joinContinuation(html, cont); ok {
+					html = merged
+					draft.HTML = html
+					draft.Meta = cmeta
+					draft.Attempts = attempts
+					check = validate.Validate(html, *plan)
+					continue
+				}
+			}
+			log.Printf("续写兜底失败（第 %d 轮）：%v", attempts, cerr)
+		}
 		fixReq := "修复以下校验问题，保持其余功能不变：\n- " + strings.Join(check.Errors, "\n- ")
-		raw, meta, err = s.LLM.Generate(ctx, fixReq, *plan, html)
+		rctx, cancelFix := context.WithTimeout(ctx, callBudget)
+		raw, meta, err = s.LLM.Generate(rctx, fixReq, *plan, html)
+		cancelFix()
 		if err != nil {
 			return nil, err
 		}
