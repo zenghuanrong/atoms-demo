@@ -54,3 +54,14 @@ export type Workspace = {
 };
 
 export type Meta = { chars: number; ms: number; model?: string; note?: string; attempts?: number };
+
+// 运行步骤（pending 历史步骤 / SSE step 事件）：lines 为已生成代码行数，
+// 老数据可能只回 chars，前端按 chars/40 向下取整折算兜底。
+export type RunStep = {
+  stage?: string;
+  label?: string;
+  at?: string;
+  done?: boolean;
+  chars?: number;
+  lines?: number;
+};
