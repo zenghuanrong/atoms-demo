@@ -379,13 +379,14 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
   }, []);
 
   // 追加一条本地乐观用户消息；id 用本地前缀，避免和服务端消息冲突。
-  const addOptimisticMessage = useCallback((text: string) => {
+  // projectId 绑定当前项目：切项目时不会再串到别的会话里。
+  const addOptimisticMessage = useCallback((text: string, projectID = "") => {
     const id = `local-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     setOptimisticMessages((previous) => [
       ...previous,
       {
         id,
-        projectId: "",
+        projectId: projectID,
         role: "user",
         type: "text",
         payload: { text },
@@ -402,6 +403,10 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
     };
     setWorkspace(next);
     setActiveProjectId(next.project.id);
+    // 新建项目时乐观消息还没有归属，落到刚创建的项目上，避免它漂浮在其它会话里。
+    setOptimisticMessages((previous) =>
+      previous.map((m) => (m.projectId ? m : { ...m, projectId: next.project.id })),
+    );
     setPreviewLive("");
     setProjects((previous) => {
       if (previous.some((item) => item.id === next.project.id)) {
@@ -949,16 +954,19 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
   );
 
   // 合并服务端消息与本地乐观项：服务端已带回同一条用户消息时，按内容去掉乐观项，避免重复气泡。
+  // 关键：乐观项只在它所属的项目里显示，否则一个会话里打的字会「串」到其它会话。
   const messages = useMemo(() => {
     const server = workspace?.messages || [];
     const serverUserTexts = new Set(
       server.filter((m) => m.role === "user").map((m) => messageText(m).trim()),
     );
     const pending = optimisticMessages.filter(
-      (m) => !serverUserTexts.has(messageText(m).trim()),
+      (m) =>
+        (!m.projectId || m.projectId === activeProjectId) &&
+        !serverUserTexts.has(messageText(m).trim()),
     );
     return [...server, ...pending];
-  }, [workspace?.messages, optimisticMessages]);
+  }, [workspace?.messages, optimisticMessages, activeProjectId]);
   const showIntro = !workspace || (workspace.versions.length === 0 && messages.length === 0 && phase === "idle");
   const pendingPlan = phase === "confirm" && planDraft ? planDraft : null;
 
@@ -989,6 +997,16 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
                 type="button"
                 className={`project-item ${activeProjectId === project.id ? "active" : ""}`}
                 onClick={() => {
+                  // 切项目先清掉上一个会话的临时态，否则气泡/方案卡会串到新会话。
+                  setOptimisticMessages([]);
+                  setPhase("idle");
+                  setError("");
+                  setGuide(null);
+                  setDiff(null);
+                  setPlan(null);
+                  setPlanDraft(null);
+                  setSteps([]);
+                  runningSinceRef.current = null;
                   loadWorkspace(project.id).catch((reason: Error) => setError(reason.message));
                   setPreviewLive("");
                 }}
