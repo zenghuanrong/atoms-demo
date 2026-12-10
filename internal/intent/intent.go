@@ -292,3 +292,39 @@ func extractExpr(text string) string {
 	}
 	return ""
 }
+
+// ApplyVerdict 把模型复核的结果合进本地结论。
+// 原则：本地已经判出来的（新建/修改/工具）不动，只有本地拿不准（clarify）时才采纳模型，
+// 避免模型一句话把本地稳定的规则推翻。
+func ApplyVerdict(local Result, verdict, reason string) Result {
+	if local.Action != ActionClarify {
+		return local
+	}
+	switch verdict {
+	case "revise":
+		out := Result{
+			Kind:       KindModify,
+			Action:     ActionRevise,
+			Label:      "增量修改",
+			Confidence: 0.7,
+			Reason:     "本地未命中，模型判定为修改/修复：" + strings.TrimSpace(reason),
+			Slots:      map[string]string{},
+			Skill:      local.Skill,
+			SkillName:  local.SkillName,
+		}
+		return out
+	case "new_app":
+		out := Result{
+			Kind:       KindNewApp,
+			Action:     ActionGenerate,
+			Label:      "新建应用",
+			Confidence: 0.7,
+			Reason:     "本地未命中，模型判定为新建：" + strings.TrimSpace(reason),
+			Slots:      map[string]string{},
+			Skill:      local.Skill,
+			SkillName:  local.SkillName,
+		}
+		return out
+	}
+	return local
+}

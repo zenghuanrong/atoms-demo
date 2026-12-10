@@ -324,10 +324,7 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 意图闸门：没识别到新建/修改就返回引导，不建 run、不生成应用。
-	in := intent.Classify(req, p.CurrentVersionID != "")
-	if in.Kind == intent.KindModify && in.Skill == "" {
-		in = withProjectSkill(r, s, p.ID, in)
-	}
+	in := s.resolveIntent(r, p, req)
 	if in.Action == intent.ActionClarify {
 		clarifyIntent(w, r, s, p.ID, req, in)
 		return
@@ -429,11 +426,14 @@ func (s *Server) revise(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 意图闸门：一句话既不是在改、也不是在建，就别把上一版改坏，先让用户说清楚。
-	in := intent.Classify(req, true)
-	if in.Skill == "" {
-		in = withProjectSkill(r, s, p.ID, in)
-	}
+	in := s.resolveIntent(r, p, req)
 	if in.Action == intent.ActionClarify {
+		clarifyIntent(w, r, s, p.ID, req, in)
+		return
+	}
+	if in.Action != intent.ActionRevise {
+		// 修改接口只做修改：模型说这不是在改，就引导用户重说，不要顺手新建一版。
+		in.Action = intent.ActionClarify
 		clarifyIntent(w, r, s, p.ID, req, in)
 		return
 	}

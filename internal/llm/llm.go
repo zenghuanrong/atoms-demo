@@ -604,3 +604,67 @@ func (c *Client) callChat(ctx context.Context, body map[string]any) (string, err
 	}
 	return "", fmt.Errorf("模型返回里没有可用的正文")
 }
+
+// judgeSystemPrompt 只做一件事：判断用户这句话是在"修/改现有应用"、"新建应用"，
+// 还是两者都不是。输出极短，避免把分类变成又一次生成。
+const judgeSystemPrompt = `你是应用生成平台的意图分类器。用户已经有一个可运行的应用，现在说了一句话。
+请判断这句话属于哪一类：
+- revise：在要求修好/改好/重做当前这个应用（报错、白屏、没法玩、太丑、要加功能、要换样式、要重新生成）
+- new_app：明确要做一个全新的、与当前应用不同的应用
+- none：既不是修也不是建（闲聊、提问、问怎么用、说不清楚要干什么）
+
+只输出一行 JSON，不要解释，格式：{"action":"revise|new_app|none","reason":"不超过20字的中文理由"}`
+
+// JudgeRepair 让模型复核一次意图。本地规则没判出来时才会调到这里，
+// 所以它必须便宜、快、失败可降级：max_tokens 很小，超时由调用方控制。
+func (c *Client) JudgeRepair(ctx context.Context, text string, hasVersion bool) (string, string, error) {
+	hint := "当前项目还没有任何版本。"
+	if hasVersion {
+		hint = "当前项目已经有一个可运行的版本。"
+	}
+	body := map[string]any{
+		"model":       c.Model,
+		"temperature": 0,
+		"max_tokens":  80,
+		"stream":      false,
+		"messages": []map[string]string{
+			{"role": "system", "content": judgeSystemPrompt + "\n" + hint},
+			{"role": "user", "content": text},
+		},
+	}
+	content, err := c.callChat(ctx, body)
+	if err != nil {
+		return "", "", err
+	}
+	verdict, reason := parseVerdict(content)
+	return verdict, reason, nil
+}
+
+// parseVerdict 容错解析模型输出：优先当 JSON，解析不出来再按关键词兜底，
+// 都认不出来就返回 none，交给本地引导，绝不因为格式问题把用户的修改请求吞掉。
+func parseVerdict(content string) (string, string) {
+	trimmed := strings.TrimSpace(content)
+	if start := strings.Index(trimmed, "{"); start >= 0 {
+		if end := strings.LastIndex(trimmed, "}"); end > start {
+			var parsed struct {
+				Action string `json:"action"`
+				Reason string `json:"reason"`
+			}
+			if err := json.Unmarshal([]byte(trimmed[start:end+1]), &parsed); err == nil {
+				action := strings.ToLower(strings.TrimSpace(parsed.Action))
+				switch action {
+				case "revise", "new_app", "none":
+					return action, strings.TrimSpace(parsed.Reason)
+				}
+			}
+		}
+	}
+	lower := strings.ToLower(trimmed)
+	switch {
+	case strings.Contains(lower, "revise"):
+		return "revise", "模型判定为修改/修复现有应用"
+	case strings.Contains(lower, "new_app") || strings.Contains(lower, "new app"):
+		return "new_app", "模型判定为新建应用"
+	}
+	return "none", ""
+}

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"atoms-full/internal/intent"
+	"atoms-full/internal/model"
 	"atoms-full/internal/skillpack"
 	"atoms-full/internal/toolkit"
 )
@@ -44,11 +46,45 @@ func (s *Server) intentPreview(w http.ResponseWriter, r *http.Request) {
 			hasVersion = true
 		}
 	}
-	result := intent.Classify(text, hasVersion)
-	if result.Kind == intent.KindModify && result.Skill == "" {
-		result = withProjectSkill(r, s, body.ProjectID, result)
-	}
+	result := s.resolveIntentWith(r, body.ProjectID, hasVersion, text)
 	writeJSON(w, 200, map[string]any{"ok": true, "intent": result})
+}
+
+// resolveIntent 是两级意图判定：先跑本地规则（零延迟、可解释），
+// 本地判成"改/建/调工具"就直接用；本地拿不准（clarify）时才让模型复核一次，
+// 免得用户一句「这玩意不行啊」被引导卡劝回去重说。
+func (s *Server) resolveIntent(r *http.Request, p *model.Project, req string) intent.Result {
+	return s.resolveIntentWith(r, p.ID, p.CurrentVersionID != "", req)
+}
+
+// resolveIntentWith 是 resolveIntent 的可复用版本（意图预览接口没有完整 Project）。
+func (s *Server) resolveIntentWith(r *http.Request, projectID string, hasVersion bool, req string) intent.Result {
+	in := intent.Classify(req, hasVersion)
+	if in.Kind == intent.KindModify && in.Skill == "" {
+		in = withProjectSkill(r, s, projectID, in)
+	}
+	if in.Action != intent.ActionClarify || s.LLM == nil {
+		return in
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	verdict, reason, err := s.LLM.JudgeRepair(ctx, req, hasVersion)
+	if err != nil {
+		// 模型不可用就保留本地结论（引导用户重说），不能把请求挂在这里。
+		return in
+	}
+	out := intent.ApplyVerdict(in, verdict, reason)
+	if out.Kind == intent.KindModify && !hasVersion {
+		// 没有版本时没东西可修，按新建处理。
+		out.Kind = intent.KindNewApp
+		out.Action = intent.ActionGenerate
+		out.Label = "新建应用"
+		out.Reason = "本地未命中，模型判定为新建（项目还没有版本）"
+	}
+	if out.Kind == intent.KindModify && out.Skill == "" {
+		out = withProjectSkill(r, s, projectID, out)
+	}
+	return out
 }
 
 // clarifyIntent 是意图闸门的出口：不建 run、不生成应用，只把这句话和引导语记进对话，
