@@ -585,6 +585,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
           setPhase("error");
           setError(run.error || "上一次生成失败或中断了，可以重试。");
           break;
+        case "patching":
         case "generating":
         case "applying": {
           // 计时起点优先用历史步骤第一条的 at，其次 run.updated_at，最后兜底当前时刻；
@@ -595,7 +596,8 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
           const base = Number.isNaN(firstAt) ? (Number.isNaN(updatedAt) ? Date.now() : updatedAt) : firstAt;
           const elapsed = Date.now() - base;
           if (runningSinceRef.current == null) runningSinceRef.current = base;
-          if (elapsed > 5 * 60 * 1000) {
+          // 后端 15 分钟才判中断；前端提前喊超时会让用户以为任务死了，状态栏也一起消失。
+          if (elapsed > 15 * 60 * 1000) {
             resetRunState();
             setPhase("error");
             setError("上一次生成超时中断了，可以重试。");
@@ -608,6 +610,7 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
             setLinesReceived(linesOf(lastStep));
             lastEventAtRef.current = base;
             startTimer(base);
+            // patching 是「改代码」，不是「落版本」；只有 applying 才显示落版本文案。
             setPhase(run.status === "applying" ? "applying" : "generating");
             setError("");
           }
@@ -640,10 +643,15 @@ export default function AtomsPage() {  const [projects, setProjects] = useState<
   useEffect(() => {
     getSessionId();
     let alive = true;
-    api<{ ok: boolean; projects: Project[] }>("/api/projects")
-      .then((result) => {
+    Promise.all([
+      api<{ ok: boolean; projects: Project[] }>("/api/projects"),
+      api<{ ok: boolean; projects: Project[] }>("/api/projects?trash=1").catch(() => ({ ok: false, projects: [] })),
+    ])
+      .then(([result, trash]) => {
         if (!alive) return;
         setProjects(result.projects || []);
+        // 回收站计数要在首屏就有值，否则刷新后恒为 0。
+        setTrashProjects(trash.projects || []);
         if (result.projects?.[0]) {
           loadWorkspace(result.projects[0].id).catch((reason: Error) => setError(reason.message));
         }

@@ -362,6 +362,7 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.finalizeRun(run.ID)
+	defer s.keepRunAlive(run.ID)()
 	_ = s.Store.SetRunIntent(r.Context(), run.ID, in, in.Skill)
 	_ = s.Store.AppendRunStep(r.Context(), run.ID, "plan", "已识别意图："+in.Label, 0, 0)
 	_, _ = s.Store.AppendMessage(r.Context(), p.ID, "user", "text", map[string]any{"text": req})
@@ -471,6 +472,7 @@ func (s *Server) revise(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.finalizeRun(run.ID)
+	defer s.keepRunAlive(run.ID)()
 	_ = s.Store.SetRunPlan(r.Context(), run.ID, plan, "patching")
 	_ = s.Store.SetRunIntent(r.Context(), run.ID, in, in.Skill)
 	_ = s.Store.AppendRunStep(r.Context(), run.ID, "apply", "已识别修改意图："+in.Label, 0, 0)
@@ -621,6 +623,27 @@ func truncateRunes(s string, limit int) string {
 	return string(runes[:limit]) + "…"
 }
 
+// keepRunAlive 在生成/修改的整个生命周期里每 45 秒刷新一次 run 的 updated_at。
+// 上游模型可能几分钟不吐一个字，没有这个心跳，pending 会以为任务不存在。
+func (s *Server) keepRunAlive(runID string) func() {
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(45 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_ = s.Store.TouchRun(ctx, runID)
+				cancel()
+			}
+		}
+	}()
+	return func() { close(done) }
+}
+
 func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.requireProject(w, r)
 	if !ok {
@@ -648,6 +671,7 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.finalizeRun(run.ID)
+	defer s.keepRunAlive(run.ID)()
 	if run.Mode == "patch" {
 		s.resumePatch(w, r, p, run)
 		return
@@ -715,6 +739,7 @@ func (s *Server) resumePatch(w http.ResponseWriter, r *http.Request, p *model.Pr
 	}
 	defer s.end(p.ID)
 	defer s.finalizeRun(run.ID)
+	defer s.keepRunAlive(run.ID)()
 
 	_ = s.Store.SetRunStatus(r.Context(), run.ID, "applying", "")
 	sseHeaders(w)

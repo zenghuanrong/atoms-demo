@@ -532,6 +532,13 @@ func (s *Store) UpsertRunStep(ctx context.Context, runID, stage, label string, c
 	return err
 }
 
+// TouchRun 刷新 run 的 updated_at。模型思考期间可能十几分钟没有任何步骤写入，
+// 不保活的话 pending 会误判成「没有进行中的任务」，前端一刷新进度就白了。
+func (s *Store) TouchRun(ctx context.Context, runID string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE runs SET updated_at=now() WHERE id=$1 AND status = ANY($2)`, runID, activeRunStatuses)
+	return err
+}
+
 // IsRunActive 判断 run 是否仍处于进行中状态。
 func (s *Store) IsRunActive(ctx context.Context, runID string) (bool, error) {
 	var n int
@@ -569,8 +576,8 @@ func (s *Store) LatestPendingRun(ctx context.Context, projectID string) (*model.
 	err := s.pool.QueryRow(ctx, `SELECT id, project_id, requirement, coalesce(plan,'null'::jsonb), status, error, interrupt_id, mode, intent, coalesce(steps,'[]'::jsonb), created_at, updated_at
 FROM runs WHERE project_id=$1 AND (
   status IN ('awaiting_apply','awaiting_confirm')
-  OR (status = ANY($2) AND updated_at > now() - interval '5 minutes')
-  OR (status = 'error' AND updated_at > now() - interval '5 minutes')
+  OR (status = ANY($2) AND updated_at > now() - interval '20 minutes')
+  OR (status = 'error' AND updated_at > now() - interval '20 minutes')
 ) ORDER BY created_at DESC LIMIT 1`, projectID, activeRunStatuses).
 		Scan(&r.ID, &r.ProjectID, &r.Requirement, &planRaw, &r.Status, &r.Error, &r.InterruptID, &r.Mode, &intentRaw, &stepsRaw, &r.CreatedAt, &r.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
